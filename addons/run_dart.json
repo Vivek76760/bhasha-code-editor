@@ -1,0 +1,7 @@
+{
+  "name": "Run Dart",
+  "description": "Runs .dart files. Needs Dart (it comes with Flutter).",
+  "runners": [
+    { "extension": "dart", "run": "dart {file}" }
+  ]
+}

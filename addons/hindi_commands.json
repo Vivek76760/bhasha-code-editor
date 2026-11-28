@@ -1,0 +1,130 @@
+{
+  "name": "Hindi Commands",
+  "description": "हिंदी में कमांड (Devanagari or English letters)",
+  "commands": [
+    {
+      "say": [
+        "folder banao {a}",
+        "{a} folder banao",
+        "फ़ोल्डर बनाओ {a}",
+        "{a} फ़ोल्डर बनाओ"
+      ],
+      "run": "New-Item -ItemType Directory -Path {a}",
+      "meaning": "नया फ़ोल्डर बनाना (make a folder)"
+    },
+    {
+      "say": [
+        "file banao {a}",
+        "{a} file banao",
+        "फ़ाइल बनाओ {a}",
+        "{a} फ़ाइल बनाओ"
+      ],
+      "run": "New-Item -ItemType File -Path {a}",
+      "meaning": "नई खाली फ़ाइल बनाना (make an empty file)"
+    },
+    {
+      "say": [
+        "files dikhao",
+        "sab dikhao",
+        "फ़ाइलें दिखाओ",
+        "सब दिखाओ"
+      ],
+      "run": "Get-ChildItem",
+      "meaning": "इस फ़ोल्डर में क्या है (list files)"
+    },
+    {
+      "say": [
+        "main kahan hoon",
+        "kahan hoon",
+        "मैं कहाँ हूँ",
+        "कहाँ हूँ"
+      ],
+      "run": "Get-Location",
+      "meaning": "अभी कौन सा फ़ोल्डर है (current folder)"
+    },
+    {
+      "say": [
+        "folder kholo {a}",
+        "{a} folder kholo",
+        "फ़ोल्डर खोलो {a}",
+        "{a} फ़ोल्डर खोलो"
+      ],
+      "run": "Set-Location -LiteralPath {a}",
+      "meaning": "फ़ोल्डर के अंदर जाना (go into a folder)"
+    },
+    {
+      "say": [
+        "peeche jao",
+        "wapas jao",
+        "पीछे जाओ",
+        "वापस जाओ"
+      ],
+      "run": "Set-Location ..",
+      "meaning": "एक फ़ोल्डर पीछे (go back one folder)"
+    },
+    {
+      "say": [
+        "file padho {a}",
+        "{a} file padho",
+        "फ़ाइल पढ़ो {a}",
+        "{a} फ़ाइल पढ़ो"
+      ],
+      "run": "Get-Content -LiteralPath {a} -Encoding UTF8",
+      "meaning": "फ़ाइल पढ़ना (read a file)"
+    },
+    {
+      "say": [
+        "copy karo {a} {b}",
+        "कॉपी करो {a} {b}"
+      ],
+      "run": "Copy-Item -LiteralPath {a} -Destination {b}",
+      "meaning": "कॉपी बनाना (copy NAME to NAME2)"
+    },
+    {
+      "say": [
+        "naam badlo {a} {b}",
+        "नाम बदलो {a} {b}"
+      ],
+      "run": "Rename-Item -LiteralPath {a} -NewName {b}",
+      "meaning": "नाम बदलना (rename NAME to NAME2)"
+    },
+    {
+      "say": [
+        "hatao {a}",
+        "mitao {a}",
+        "{a} hatao",
+        "हटाओ {a}",
+        "मिटाओ {a}",
+        "{a} हटाओ"
+      ],
+      "run": "Remove-Item -LiteralPath {a}",
+      "meaning": "हमेशा के लिए हटाना (delete)"
+    },
+    {
+      "say": [
+        "screen saaf karo",
+        "स्क्रीन साफ़ करो"
+      ],
+      "run": "Clear-Host",
+      "meaning": "स्क्रीन साफ़ करना (clear the screen)"
+    },
+    {
+      "say": [
+        "python chalao {a}",
+        "{a} chalao",
+        "पाइथन चलाओ {a}",
+        "{a} चलाओ"
+      ],
+      "run": "python {a}",
+      "meaning": "Python फ़ाइल चलाना (run a Python file)"
+    },
+    {
+      "say": [
+        "git haalat",
+        "git हालत"
+      ],
+      "run": "git status",
+      "meaning": "Git में क्या बदला (git status)"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "Run JavaScript",
+  "description": "Runs .js files. Needs Node.js on your computer.",
+  "runners": [
+    { "extension": "js", "run": "node {file}" }
+  ]
+}

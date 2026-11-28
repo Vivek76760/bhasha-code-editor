@@ -1,0 +1,10 @@
+{
+  "name": "Python Snippets",
+  "description": "Ready-made Python code. Click to insert.",
+  "snippets": [
+    { "title": "For loop", "text": "for i in range(10):\n    print(i)\n" },
+    { "title": "If / else", "text": "if x > 0:\n    print(\"yes\")\nelse:\n    print(\"no\")\n" },
+    { "title": "Function", "text": "def add(a, b):\n    return a + b\n" },
+    { "title": "Ask the user", "text": "name = input(\"नाम / Name: \")\nprint(\"Hello\", name)\n" }
+  ]
+}
