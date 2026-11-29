@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import 'spoken.dart';
 import 'theme.dart';
 
 // A running program and the text it has shown.
@@ -22,9 +23,14 @@ class ProgramRun extends ChangeNotifier {
   final bool killAll;
   // Sees what the program writes, and returns what to show.
   String Function(String words)? filter;
+  // Names to change in what is shown, such as a copy back to its file.
+  Map<String, String> rename = const {};
   bool stopped = false;
   // Set by a debugger whose own exit code does not tell of a failure.
   bool failed = false;
+  // Set when the debugger itself types into the program.
+  bool inputTaken = false;
+  bool inputEnded = false;
 
   static const int most = 30000; // letters kept on screen
 
@@ -32,6 +38,8 @@ class ProgramRun extends ChangeNotifier {
   bool running = true;
   // Called when the Output tab is closed.
   VoidCallback? onClose;
+  // Set while a Flutter app is being debugged: hot reload or restart.
+  void Function(bool restart)? reload;
 
   Process? process;
   Timer? refresh;
@@ -98,7 +106,10 @@ class ProgramRun extends ChangeNotifier {
 
   void add(String words) {
     if (closed) return;
-    text += words.replaceAll('\r', '');
+    var shown = words;
+    rename.forEach((from, to) => shown = shown.replaceAll(from, to));
+    if (rename.isNotEmpty) shown = ownNames(shown);
+    text += shown.replaceAll('\r', '');
     if (text.length > most) text = text.substring(text.length - most);
     // Many lines are drawn together, to stay light on old laptops.
     refresh ??= Timer(const Duration(milliseconds: 80), () {
@@ -118,14 +129,25 @@ class ProgramRun extends ChangeNotifier {
   // Sends one typed line to the program.
   void send(String line) {
     final target = process;
-    if (target == null) return;
+    if (target == null || inputEnded) return;
     add('$line\n');
     target.stdin.add(utf8.encode('$line\n'));
   }
 
   // Writes a line to the program without showing it.
   void write(String line) {
-    process?.stdin.add(utf8.encode('$line\n'));
+    if (!inputEnded) process?.stdin.add(utf8.encode('$line\n'));
+  }
+
+  // Like Ctrl+Z in a terminal: nothing more will be typed. A program
+  // that is waiting for more input can then finish.
+  void endInput() {
+    final target = process;
+    if (target == null || inputEnded || inputTaken) return;
+    add('--- End of input ---\n');
+    inputEnded = true;
+    target.stdin.close().catchError((Object _) {});
+    notifyListeners();
   }
 
   // Ends the program, and anything it started.
@@ -224,23 +246,47 @@ class _OutputViewState extends State<OutputView> {
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-            child: TextField(
-              controller: input,
-              focusNode: widget.focusNode,
-              autofocus: true,
-              readOnly: !widget.run.running,
-              onSubmitted: enter,
-              style: style,
-              decoration: InputDecoration(
-                isDense: true,
-                hintText: widget.run.running
-                    ? 'If the program asks, type here and press Enter'
-                    : 'Program ended',
-                enabledBorder: OutlineInputBorder(
-                    borderSide: BorderSide(color: accent.withAlpha(150))),
-                focusedBorder: const OutlineInputBorder(
-                    borderSide: BorderSide(color: accent)),
-              ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: input,
+                    focusNode: widget.focusNode,
+                    autofocus: true,
+                    readOnly:
+                        !widget.run.running || widget.run.inputEnded,
+                    onSubmitted: enter,
+                    style: style,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      hintText: !widget.run.running
+                          ? 'Program ended'
+                          : widget.run.inputEnded
+                              ? 'Input ended'
+                              : 'If the program asks, type here and press Enter',
+                      enabledBorder: OutlineInputBorder(
+                          borderSide:
+                              BorderSide(color: accent.withAlpha(150))),
+                      focusedBorder: const OutlineInputBorder(
+                          borderSide: BorderSide(color: accent)),
+                    ),
+                  ),
+                ),
+                if (!widget.run.inputTaken)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 6),
+                    child: Tooltip(
+                      message: 'Tell the program there is no more typing',
+                      child: TextButton(
+                        onPressed:
+                            widget.run.running && !widget.run.inputEnded
+                                ? widget.run.endInput
+                                : null,
+                        child: const Text('End input'),
+                      ),
+                    ),
+                  ),
+              ],
             ),
           ),
         ],

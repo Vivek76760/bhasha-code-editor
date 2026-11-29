@@ -89,11 +89,11 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "Vivek M" "\0"
+            VALUE "CompanyName", "com.example" "\0"
             VALUE "FileDescription", "Bhasha Code Editor" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "lite_editor" "\0"
-            VALUE "LegalCopyright", "Copyright 2026 Vivek M. Apache License 2.0." "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 com.example. All rights reserved." "\0"
             VALUE "OriginalFilename", "lite_editor.exe" "\0"
             VALUE "ProductName", "Bhasha Code Editor" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"

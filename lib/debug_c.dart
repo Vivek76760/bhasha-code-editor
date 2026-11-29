@@ -119,7 +119,7 @@ def same(a, b):
 class Session:
     def __init__(self, script):
         self.script = script
-        self.home = os.path.normcase(os.path.dirname(script))
+        self.home = os.path.normcase(project or os.path.dirname(script))
         self.breaks = {}
 
     def file_of(self, frame):
@@ -219,8 +219,8 @@ class Session:
 
     def run(self, pause_first):
         if pause_first and not any(self.breaks.values()):
-            quiet('tbreak program::main' if is_rust(self.script)
-                  else 'tbreak main')
+            quiet('tbreak ' + (rust_main if is_rust(self.script)
+                               else 'main'))
         command = 'run'
         crashed = None
         while True:
@@ -268,14 +268,71 @@ class Session:
         return None if not code else 'the program ended with code %s' % code
 
 
+# Set for a Cargo project: its top folder.
+project = None
+# Where a Rust program begins.
+rust_main = 'program::main'
+
+
+def compile_cargo(script):
+    # Cargo builds the whole project and says where the program is.
+    global rust_main
+    words = ['cargo', 'build',
+             '--message-format=json-render-diagnostics']
+    env = dict(os.environ)
+    if os.name == 'nt':
+        words += ['--target', 'x86_64-pc-windows-gnu']
+        linker = env.get('BHASHA_CC')
+        if linker:
+            env['CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER'] = linker
+    done = subprocess.Popen(words, cwd=project, env=env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE)
+    programs = []
+    for line in done.stdout:
+        try:
+            message = json.loads(line.decode('utf-8', 'replace'))
+        except ValueError:
+            continue
+        target = message.get('target') or {}
+        if (message.get('reason') == 'compiler-artifact'
+                and message.get('executable')
+                and 'bin' in target.get('kind', [])):
+            programs.append((message['executable'], target))
+    if done.wait() != 0:
+        return None
+    if not programs:
+        say('This project does not make a program that can be run.')
+        return None
+
+    def choice(item):
+        source = os.path.normcase(item[1].get('src_path', ''))
+        if source == os.path.normcase(script):
+            return 0
+        return 1 if source.endswith(os.path.join('src', 'main.rs')) else 2
+
+    program, target = sorted(programs, key=choice)[0]
+    rust_main = target['name'].replace('-', '_') + '::main'
+    return program
+
+
 def is_rust(script):
-    return script.lower().endswith('.rs')
+    return script.lower().endswith(('.rs', '.brs'))
 
 
-def compile_rust(script, folder):
+def compile_rust(script, folder, source=None):
     program = os.path.join(folder, 'program.exe')
     words = ['rustc', '-g', '--edition', '2024', '--crate-name', 'program',
              '-o', program, script]
+    if source is not None:
+        # The Rust form of a .brs file is built, but errors, breakpoints and
+        # the debugger still point at the file the person wrote.
+        copy = os.path.join(folder, os.path.basename(script))
+        with open(copy, 'w', encoding='utf-8', newline='') as out:
+            out.write(source)
+        words[-1] = copy
+        words[1:1] = ['--remap-path-prefix',
+                      folder + '=' + os.path.dirname(script)]
     if os.name == 'nt':
         # GDB reads the GNU kind of Windows program, not the Microsoft kind.
         words[1:1] = ['--target', 'x86_64-pc-windows-gnu']
@@ -307,9 +364,11 @@ def show_rust_values():
         pass  # Values still show, only less neatly.
 
 
-def compile_program(script, folder):
+def compile_program(script, folder, source=None):
+    if project and script.lower().endswith('.rs'):
+        return compile_cargo(script)
     if is_rust(script):
-        return compile_rust(script, folder)
+        return compile_rust(script, folder, source)
     cpp = not script.lower().endswith('.c')
     compiler = os.environ.get('BHASHA_CXX' if cpp else 'BHASHA_CC')
     compiler = compiler or ('g++' if cpp else 'gcc')
@@ -347,7 +406,9 @@ def main():
     send({'hello': os.environ.pop('BHASHA_DEBUG_TOKEN')})
     start = json.loads(incoming.readline())
     script = os.path.abspath(start['script'])
-    os.chdir(os.path.dirname(script))
+    global project
+    project = os.environ.pop('BHASHA_PROJECT', None)
+    os.chdir(os.environ.pop('BHASHA_CWD', None) or os.path.dirname(script))
     threading.Thread(target=listen, daemon=True).start()
     for setting in ('confirm off', 'pagination off', 'breakpoint pending on',
                     'print thread-events off', 'print inferior-events off',
@@ -363,7 +424,8 @@ def main():
     folder = tempfile.mkdtemp(prefix='bhasha_c_')
     problem = None
     try:
-        program = compile_program(script, folder)
+        program = compile_program(
+            script, folder, (start.get('words') or {}).get('rust_source'))
         if program is None:
             problem = 'the program did not compile'
         else:

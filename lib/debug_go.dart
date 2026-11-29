@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'debug_link.dart';
 import 'debugger.dart';
+import 'project.dart';
 
 // Finds Delve, the Go debugger: on the PATH, or in D:\devtools.
 Future<String?> findDlv() async {
@@ -37,10 +38,30 @@ Future<String?> _where(String program) async {
   return null;
 }
 
+// What to build for a _test.go file: the module's package, or without
+// go.mod every .go file in the same folder.
+List<String> goTestPackage(String script) {
+  final folder = File(script).parent;
+  var up = folder;
+  while (true) {
+    if (File('${up.path}${Platform.pathSeparator}go.mod').existsSync()) {
+      return const ['.'];
+    }
+    if (up.parent.path == up.path) break;
+    up = up.parent;
+  }
+  return [
+    for (final item in folder.listSync())
+      if (item is File && item.path.toLowerCase().endsWith('.go'))
+        item.uri.pathSegments.last,
+  ];
+}
+
 // Go, using Delve. Delve builds the file, then waits for us on a
 // connection that stays inside this computer.
 class GoDebug extends SocketDebug {
-  GoDebug(super.debugger, super.script, {required this.pauseFirst}) {
+  GoDebug(super.debugger, super.script,
+      {required this.pauseFirst, this.project}) {
     // The first build can be slow on an old laptop.
     giveUp?.cancel();
     giveUp = Timer(const Duration(minutes: 5), () {
@@ -50,22 +71,32 @@ class GoDebug extends SocketDebug {
 
   // false runs the program without stopping.
   final bool pauseFirst;
+  // The module's top folder, when the file belongs to one.
+  final String? project;
   final Directory folder = Directory.systemTemp.createTempSync('bhasha_go_');
   Socket? socket;
   bool gone = false;
   final Map<int, Completer<Map<String, dynamic>>> waiting = {};
   int count = 0;
   final List<int> breakIds = [];
-  int? entry;
+  // Stops added only to pause at the start.
+  final List<int> entries = [];
+  late final bool test = script.toLowerCase().endsWith('_test.go');
 
   @override
   List<String> get arguments => [
-        'debug',
-        script,
+        test ? 'test' : 'debug',
+        if (test)
+          ...goTestPackage(script)
+        else if (project != null)
+          '.'
+        else
+          script,
         '--headless',
         '--api-version=2',
         '--listen=127.0.0.1:0',
         '--output=${folder.path}${Platform.pathSeparator}program.exe',
+        if (test) ...['--', '-test.v'],
       ];
 
   @override
@@ -100,13 +131,30 @@ class GoDebug extends SocketDebug {
         : const <String, List<int>>{};
     await setBreaks(breaks);
     // Without breakpoints, stop where main begins.
+    // A test file has no main of its own: stop at its tests.
     if (pauseFirst && breaks.isEmpty) {
-      final made = await ask('CreateBreakpoint', {
-        'Breakpoint': {'functionName': 'main.main'}
-      });
-      entry = (made['Breakpoint'] as Map)['id'] as int;
+      for (final name in test ? await testNames() : const ['main.main']) {
+        final made = await ask('CreateBreakpoint', {
+          'Breakpoint': {'functionName': name}
+        });
+        entries.add((made['Breakpoint'] as Map)['id'] as int);
+      }
     }
     await move('continue');
+  }
+
+  // The full names of the Test functions written in this file.
+  Future<List<String>> testNames() async {
+    final own = [
+      for (final found
+          in RegExp(r'^func\s+(Test\w*)\s*\(', multiLine: true, unicode: true)
+              .allMatches(await File(script).readAsString()))
+        if (found.group(1) != 'TestMain') found.group(1)!,
+    ];
+    if (own.isEmpty) return const [];
+    final answer =
+        await ask('ListFunctions', {'Filter': '\\.(${own.join('|')})\$'});
+    return [for (final name in (answer['Funcs'] as List?) ?? const []) name as String];
   }
 
   // Sends one request to Delve and waits for its answer.
@@ -186,9 +234,18 @@ class GoDebug extends SocketDebug {
 
   String local(String file) => file.replaceAll('/', Platform.pathSeparator);
 
-  // Only the opened file is built, so only it is the person's own.
-  bool isScript(String file) =>
-      local(file).toLowerCase() == script.toLowerCase();
+  // The person's own files: the opened file, or the whole project.
+  bool isScript(String file) {
+    final own = project;
+    if (own != null && !test) return insideFolder(local(file), own);
+    return local(file).toLowerCase() == script.toLowerCase();
+  }
+
+  // The path as the editor knows it.
+  String shown(String file) =>
+      local(file).toLowerCase() == script.toLowerCase()
+          ? script
+          : local(file);
 
   // Runs or steps, then shows where the program stopped.
   Future<void> move(String action) async {
@@ -201,11 +258,10 @@ class GoDebug extends SocketDebug {
         await finish();
         return;
       }
-      final first = entry;
-      if (first != null) {
-        entry = null;
-        await ask('ClearBreakpoint', {'Id': first});
+      for (final id in entries) {
+        await ask('ClearBreakpoint', {'Id': id});
       }
+      entries.clear();
       final thread = state['currentThread'] as Map<String, dynamic>?;
       if (thread == null) {
         next = 'continue';
@@ -263,7 +319,7 @@ class GoDebug extends SocketDebug {
         'name': ((frames[i]['function'] as Map?)?['name'] as String? ??
                 '(code)')
             .replaceFirst('main.', ''),
-        'file': script,
+        'file': shown(file),
         'line': frames[i]['line'] as int,
       });
     }
@@ -289,7 +345,7 @@ class GoDebug extends SocketDebug {
     debugger.paused(
         this,
         PauseInfo(<String, dynamic>{
-          'file': script,
+          'file': stack.first['file'],
           'line': stack.first['line'],
           'variables': variables,
           'stack': stack,

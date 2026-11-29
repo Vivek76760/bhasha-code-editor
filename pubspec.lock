@@ -169,10 +169,9 @@ packages:
   flutter_pty:
     dependency: "direct main"
     description:
-      name: flutter_pty
-      sha256: c2f3b3160b519ac820fa3f6ef175361f2dfc52c557465643589542e9f229ad66
-      url: "https://pub.dev"
-    source: hosted
+      path: "packages/flutter_pty"
+      relative: true
+    source: path
     version: "0.4.2"
   flutter_test:
     dependency: "direct dev"
@@ -368,10 +367,9 @@ packages:
   xterm:
     dependency: "direct main"
     description:
-      name: xterm
-      sha256: "168dfedca77cba33fdb6f52e2cd001e9fde216e398e89335c19b524bb22da3a2"
-      url: "https://pub.dev"
-    source: hosted
+      path: "packages/xterm"
+      relative: true
+    source: path
     version: "4.0.0"
   zmodem:
     dependency: transitive

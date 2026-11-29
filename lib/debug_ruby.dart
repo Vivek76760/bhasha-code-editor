@@ -137,7 +137,7 @@ $stderr.reopen($stdout)
 $stderr.sync = true
 
 bhasha_script, bhasha_trace = BhashaDebug.start
-Dir.chdir(File.dirname(bhasha_script))
+Dir.chdir(ENV.delete('BHASHA_CWD') || File.dirname(bhasha_script))
 $0 = bhasha_script
 ARGV.clear
 bhasha_problem = nil

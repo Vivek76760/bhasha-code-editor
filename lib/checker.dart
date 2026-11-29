@@ -11,7 +11,10 @@ import 'debug_lua.dart';
 import 'debug_php.dart';
 import 'debug_ruby.dart';
 import 'debugger.dart' show debugLanguage;
-import 'extensions.dart' show pythonWords;
+import 'extensions.dart' show pythonWords, rustWords;
+import 'project.dart';
+import 'rust_words.dart';
+import 'spoken.dart';
 
 // Finds errors with each language's own tool. The tool runs only for a
 // moment and then closes, so nothing heavy stays in memory. The file is
@@ -30,19 +33,48 @@ class CheckResult {
   final String? note;
 }
 
-bool canCheck(String path) =>
-    debugLanguage(path) != null &&
-    !path.toLowerCase().endsWith('_test.go');
+bool canCheck(String path) => debugLanguage(path) != null;
 
 // These take long on an old laptop, so they are checked only on save.
 bool slowCheck(String path) =>
     const {'dart', 'dotnet', 'kotlin'}.contains(debugLanguage(path));
 
-Future<CheckResult> checkFile(String path) async {
+// These only look at the one file and are quick, so text that is not yet
+// saved can be checked while it is being typed.
+bool liveCheck(String path) => const {'python', 'node', 'ruby', 'php', 'lua'}
+    .contains(debugLanguage(path));
+
+// With "text", a temporary copy holding it is checked instead of the file.
+Future<CheckResult> checkFile(String path, {String? text}) async {
   Directory? folder;
   try {
     folder = Directory.systemTemp.createTempSync('bhasha_check_');
-    return await _check(path, folder.path);
+    final ending = realEnding(path);
+    if (text == null && ending == null) {
+      return await _check(path, folder.path);
+    }
+    var name = path.substring(path.lastIndexOf(RegExp(r'[\\/]')) + 1);
+    var words = text ?? await File(path).readAsString();
+    if (ending != null) {
+      // Indian words are changed first; the copy is what gets checked.
+      final table = wordsFor(path);
+      if (table.isEmpty) {
+        return const CheckResult([],
+            'Not checked: install the Indian code words add-on (puzzle icon).');
+      }
+      words = translateCode(words, ending, table);
+      name = realName(name);
+    }
+    final typed = Directory('${folder.path}${Platform.pathSeparator}typed')
+      ..createSync();
+    final copy = File('${typed.path}${Platform.pathSeparator}$name')
+      ..writeAsStringSync(words);
+    final done = await _check(copy.path, folder.path);
+    if (ending == null) return done;
+    return CheckResult([
+      for (final problem in done.problems)
+        Problem(problem.line, ownNames(problem.message)),
+    ], done.note);
   } on ProcessException catch (e) {
     return CheckResult(const [], 'Not checked: ${e.executable} was not found.');
   } on TimeoutException {
@@ -197,11 +229,54 @@ List<Problem> _numbered(String words) => [
         Problem(int.parse(found.group(1)!), found.group(2)!),
     ];
 
+// A file of a project is checked with the whole project, because it may
+// use things written in the other files.
+Future<CheckResult?> _checkProject(
+    Project project, String path, String out) async {
+  final name = path.substring(path.lastIndexOf(RegExp(r'[\\/]')) + 1);
+  if (project.kind == 'cargo') {
+    final done = await _run(
+        'cargo', ['check', '--message-format=short'], project.folder);
+    return _result(done, _colonErrors(done.words, name));
+  }
+  if (project.kind == 'go') {
+    const usual = r'D:\devtools\go\bin\go.exe';
+    final done = await _run(
+        Platform.isWindows && File(usual).existsSync() ? usual : 'go',
+        ['build', '-o', '$out.exe', '.'],
+        File(path).parent.path,
+        environment: await goEnvironment());
+    return _result(done, _colonErrors(done.words, name, mustSayError: false));
+  }
+  if (project.kind == 'csharp') {
+    final dotnet = await findDotnet();
+    final done = await _run(
+        dotnet,
+        ['build', project.file, '-o', out, '--disable-build-servers'],
+        project.folder,
+        environment: dotnetEnvironment(dotnet));
+    final pattern = RegExp(
+        '${RegExp.escape(name)}\\((\\d+),\\d+\\): error ([^\\[\\n]*)',
+        caseSensitive: false);
+    return _result(done, [
+      for (final found in pattern.allMatches(done.words))
+        Problem(int.parse(found.group(1)!), found.group(2)!.trim()),
+    ]);
+  }
+  return null;
+}
+
 Future<CheckResult> _check(String path, String folder) async {
   final name = path.substring(path.lastIndexOf(RegExp(r'[\\/]')) + 1);
   final lower = path.toLowerCase();
   final separator = Platform.pathSeparator;
   final out = '$folder${separator}out';
+
+  final whole = findProject(path);
+  if (whole != null) {
+    final done = await _checkProject(whole, path, out);
+    if (done != null) return done;
+  }
 
   String temporary(String file, String words) {
     final made = File('$folder$separator$file')..writeAsStringSync(words);
@@ -310,9 +385,20 @@ Future<CheckResult> _check(String path, String folder) async {
       return _result(done, _colonErrors(done.words, name));
 
     case 'rust':
+      var source = await File(path).readAsString();
+      var checked = path;
+      if (isSpokenRust(path)) {
+        final words = rustWords();
+        if (words.isEmpty) {
+          return const CheckResult(
+              [], 'Not checked: install the Rust words add-on (puzzle icon).');
+        }
+        // The same file name, so the errors can be found again.
+        source = translateRust(source, words);
+        checked = temporary(name, source);
+      }
       // A file without main is part of something bigger.
-      final main = RegExp(r'\bfn\s+main\b')
-          .hasMatch(await File(path).readAsString());
+      final main = RegExp(r'\bfn\s+main\b').hasMatch(source);
       final done = await _run(
           'rustc',
           [
@@ -325,7 +411,7 @@ Future<CheckResult> _check(String path, String folder) async {
             '--error-format=short',
             '-o',
             out,
-            path,
+            checked,
           ],
           folder);
       return _result(done, _colonErrors(done.words, name));
@@ -334,7 +420,9 @@ Future<CheckResult> _check(String path, String folder) async {
       const usual = r'D:\devtools\go\bin\go.exe';
       final done = await _run(
           Platform.isWindows && File(usual).existsSync() ? usual : 'go',
-          ['build', '-o', '$out.exe', path],
+          lower.endsWith('_test.go')
+              ? ['test', '-c', '-o', '$out.exe', ...goTestPackage(path)]
+              : ['build', '-o', '$out.exe', path],
           File(path).parent.path,
           environment: await goEnvironment());
       return _result(

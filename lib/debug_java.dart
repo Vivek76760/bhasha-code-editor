@@ -147,7 +147,9 @@ public class BhashaDebug {
                 "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8",
                 "-Dstderr.encoding=UTF-8", "-Dstdin.encoding=UTF-8",
                 "-cp", classPath, mainClass);
-        builder.directory(script.getParent().toFile());
+        String folder = System.getenv("BHASHA_CWD");
+        builder.directory(folder != null ? Paths.get(folder).toFile()
+                : script.getParent().toFile());
         target = builder.start();
 
         // The first line tells which port the program is waiting on.

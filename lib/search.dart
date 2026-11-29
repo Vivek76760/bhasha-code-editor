@@ -45,7 +45,7 @@ class _SearchViewState extends State<SearchView> {
   // Limits keep an old laptop quick.
   static const int mostHits = 500;
   static const int mostFiles = 5000;
-  static const int biggest = 300 * 1024;
+  static const int biggest = 1024 * 1024;
 
   final TextEditingController box = TextEditingController();
   final TextEditingController replacement = TextEditingController();

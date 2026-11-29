@@ -1,5 +1,5 @@
 name: lite_editor
-description: "A light code editor for old laptops, with Indian languages."
+description: "A new Flutter project."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -37,6 +37,14 @@ dependencies:
   xterm: ^4.0.0
   flutter_pty: ^0.4.2
   file_selector: ^1.1.0
+
+# Our own changed copies, for Indian letters and folder names in terminals.
+# Both keep their MIT licences.
+dependency_overrides:
+  flutter_pty:
+    path: packages/flutter_pty
+  xterm:
+    path: packages/xterm
 
 dev_dependencies:
   flutter_test:

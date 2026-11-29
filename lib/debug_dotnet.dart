@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'debug_link.dart';
 import 'debugger.dart';
+import 'project.dart';
 
 // Finds the dotnet command that has the SDK: D:\devtools first.
 Future<String> findDotnet() async {
@@ -47,6 +48,10 @@ internal static class BhashaDebugWait
     [System.Runtime.CompilerServices.ModuleInitializer]
     internal static void Wait()
     {
+        if (Environment.GetEnvironmentVariable("BHASHA_CS_WAIT") != "1")
+        {
+            return;
+        }
         try
         {
             var utf8 = new System.Text.UTF8Encoding(false);
@@ -71,7 +76,8 @@ class DotnetDebug extends SocketDebug {
   DotnetDebug(super.debugger, super.script,
       {required this.dotnet,
       required this.netcoredbg,
-      required this.pauseFirst}) {
+      required this.pauseFirst,
+      this.projectFile}) {
     // Building can be slow; the timer starts when the program does.
     giveUp?.cancel();
   }
@@ -80,6 +86,12 @@ class DotnetDebug extends SocketDebug {
   final String netcoredbg;
   // false runs the program without stopping.
   final bool pauseFirst;
+  // The .csproj, when the file belongs to a project.
+  final String? projectFile;
+  // Files that have breakpoints set now.
+  final Set<String> lit = {};
+  late String _program = '${folder.path}${Platform.pathSeparator}out'
+      '${Platform.pathSeparator}program.dll';
   final Directory folder = Directory.systemTemp.createTempSync('bhasha_cs_');
   Process? adapter;
   bool gone = false;
@@ -90,10 +102,6 @@ class DotnetDebug extends SocketDebug {
   int count = 0;
   final Map<int, Completer<Map<String, dynamic>>> waiting = {};
   final List<int> incoming = [];
-
-  String get _program =>
-      '${folder.path}${Platform.pathSeparator}out'
-      '${Platform.pathSeparator}program.dll';
 
   @override
   List<String> get arguments => [_program];
@@ -113,12 +121,9 @@ class DotnetDebug extends SocketDebug {
     if (int.tryParse(major) == null) {
       return 'The .NET SDK was not found.\n${version.stderr}';
     }
-    // MSBuild gives these signs a meaning of their own.
-    var source = script.replaceAll('%', '%25');
-    for (final sign in const {';': '%3B', r'$': '%24', '@': '%40'}.entries) {
-      source = source.replaceAll(sign.key, sign.value);
-    }
-    source = const HtmlEscape(HtmlEscapeMode.attribute).convert(source);
+    final own = projectFile;
+    if (own != null) return _buildProject(own);
+    final source = _safe(script);
     final separator = Platform.pathSeparator;
     File('${folder.path}${separator}BhashaDebugWait.cs')
         .writeAsStringSync(_waiter);
@@ -165,6 +170,85 @@ class DotnetDebug extends SocketDebug {
         .replaceAll(RegExp(r' \[[^\]]*program\.csproj\]'), '');
   }
 
+  // MSBuild gives these signs a meaning of their own.
+  String _safe(String path) {
+    var words = path.replaceAll('%', '%25');
+    for (final sign in const {';': '%3B', r'$': '%24', '@': '%40'}.entries) {
+      words = words.replaceAll(sign.key, sign.value);
+    }
+    return const HtmlEscape(HtmlEscapeMode.attribute).convert(words);
+  }
+
+  // Builds the person's own project, adding the waiting code to the
+  // program without changing any of their files.
+  Future<String?> _buildProject(String file) async {
+    final separator = Platform.pathSeparator;
+    final waiter = File('${folder.path}${separator}BhashaDebugWait.cs')
+      ..writeAsStringSync(_waiter);
+    const program = r"'$(OutputType)' == 'Exe' Or "
+        r"'$(OutputType)' == 'WinExe'";
+    final targets = File('${folder.path}${separator}bhasha.targets')
+      ..writeAsStringSync('<Project>\n'
+          '  <ItemGroup Condition="$program">\n'
+          '    <Compile Include="${_safe(waiter.path)}" />\n'
+          '  </ItemGroup>\n'
+          '</Project>\n');
+    final out = '${folder.path}${separator}out';
+    final done = await Process.run(
+      dotnet,
+      [
+        'build',
+        file,
+        '-c',
+        'Debug',
+        '-o',
+        out,
+        '-p:CustomAfterMicrosoftCommonTargets=${targets.path}',
+        '-p:UseAppHost=false',
+        '--nologo',
+        '-v',
+        'quiet',
+        '--disable-build-servers',
+      ],
+      workingDirectory: File(file).parent.path,
+      environment: dotnetEnvironment(dotnet),
+      stdoutEncoding: const Utf8Codec(allowMalformed: true),
+      stderrEncoding: const Utf8Codec(allowMalformed: true),
+    );
+    if (done.exitCode != 0) return '${done.stdout}${done.stderr}';
+    // The program is the one that has run settings beside it.
+    const ending = '.runtimeconfig.json';
+    for (final item in Directory(out).listSync()) {
+      if (item.path.endsWith(ending)) {
+        _program =
+            '${item.path.substring(0, item.path.length - ending.length)}.dll';
+        return null;
+      }
+    }
+    return 'This project does not make a program that can be run.';
+  }
+
+  // The person's own files: the opened file, or the whole project.
+  bool own(String path) {
+    final file = projectFile;
+    if (file != null) return insideFolder(path, File(file).parent.path);
+    return path.toLowerCase() == script.toLowerCase();
+  }
+
+  // The files to stop in when there is no breakpoint to wait for.
+  List<String> _startFiles() {
+    final file = projectFile;
+    if (file == null) return [script];
+    final found = <String>{script};
+    for (final item in File(file).parent.listSync()) {
+      if (found.length >= 20) break;
+      if (item is File && item.path.toLowerCase().endsWith('.cs')) {
+        found.add(item.path);
+      }
+    }
+    return found.toList();
+  }
+
   @override
   Future<void> begin(String id) async {
     giveUp = Timer(const Duration(seconds: 60), () {
@@ -189,11 +273,13 @@ class DotnetDebug extends SocketDebug {
       if (_mine(breaks).isEmpty) {
         // Ask to stop at any line, then take those stops away.
         finding = true;
-        final lines = File(script).readAsLinesSync().length;
-        await setLines(
-            [for (var i = 1; i <= lines && i <= 3000; i++) i]);
+        for (final path in _startFiles()) {
+          final lines = File(path).readAsLinesSync().length;
+          await setLines(
+              path, [for (var i = 1; i <= lines && i <= 3000; i++) i]);
+        }
       } else {
-        await setLines(_mine(breaks));
+        await useBreaks(breaks);
       }
     }
     await ask('configurationDone');
@@ -201,15 +287,30 @@ class DotnetDebug extends SocketDebug {
     giveUp?.cancel();
   }
 
-  // The lines with a breakpoint in the opened file.
-  List<int> _mine(Map<String, List<int>> breaks) => [
+  // The breakpoints that are in the person's own files.
+  Map<String, List<int>> _mine(Map<String, List<int>> breaks) => {
         for (final item in breaks.entries)
-          if (item.key.toLowerCase() == script.toLowerCase()) ...item.value,
-      ];
+          if (own(item.key) && item.value.isNotEmpty) item.key: item.value,
+      };
 
-  Future<void> setLines(List<int> lines) async {
+  Future<void> useBreaks(Map<String, List<int>> breaks) async {
+    final wanted = _mine(breaks);
+    for (final path in lit.difference(wanted.keys.toSet()).toList()) {
+      await setLines(path, const []);
+    }
+    for (final item in wanted.entries) {
+      await setLines(item.key, item.value);
+    }
+  }
+
+  Future<void> setLines(String path, List<int> lines) async {
+    if (lines.isEmpty) {
+      lit.remove(path);
+    } else {
+      lit.add(path);
+    }
     await ask('setBreakpoints', {
-      'source': {'path': script},
+      'source': {'path': path},
       'breakpoints': [
         for (final line in lines) {'line': line}
       ],
@@ -307,7 +408,9 @@ class DotnetDebug extends SocketDebug {
     final crashed = body['reason'] == 'exception';
     if (finding) {
       finding = false;
-      await setLines(const []);
+      for (final path in lit.toList()) {
+        await setLines(path, const []);
+      }
     }
     if (crashed) {
       debugger.onNotice
@@ -322,17 +425,16 @@ class DotnetDebug extends SocketDebug {
     for (final item in answer['stackFrames'] as List) {
       final frame = item as Map<String, dynamic>;
       final path = (frame['source'] as Map?)?['path'] as String?;
-      final own =
-          path != null && path.toLowerCase() == script.toLowerCase();
+      final ours = path != null && own(path);
       if (newest) {
         newest = false;
-        mine = own;
+        mine = ours;
       }
-      if (!own || stack.length == 30) continue;
+      if (path == null || !ours || stack.length == 30) continue;
       top ??= frame['id'] as int;
       stack.add(<String, dynamic>{
         'name': shortName(frame['name'] as String),
-        'file': script,
+        'file': path.toLowerCase() == script.toLowerCase() ? script : path,
         'line': frame['line'] as int,
       });
     }
@@ -360,7 +462,7 @@ class DotnetDebug extends SocketDebug {
     debugger.paused(
         this,
         PauseInfo(<String, dynamic>{
-          'file': script,
+          'file': stack.first['file'],
           'line': stack.first['line'],
           'variables': variables,
           'stack': stack,
@@ -403,7 +505,7 @@ class DotnetDebug extends SocketDebug {
 
   @override
   Future<void> act(String action, Map<String, List<int>> breaks) async {
-    await setLines(_mine(breaks));
+    await useBreaks(breaks);
     await ask(
         const {
               'next': 'next',

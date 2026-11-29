@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'checker.dart' show Problem;
 import 'commands.dart' show plain;
 import 'extensions.dart';
+import 'spoken.dart';
 
 // Colours code. Whole words only, so Indian letters stay joined.
 
@@ -44,6 +45,7 @@ final RegExp _python = _build(
     r'''"{3}[\s\S]*?(?:"{3}|$)|'{3}[\s\S]*?(?:'{3}|$)|''' + _quotes);
 final RegExp _cLike = _build(r'//[^\n]*|/\*[\s\S]*?(?:\*/|$)',
     r'`(?:\\[\s\S]|[^`\\])*`?|' + _quotes);
+final RegExp _lua = _build(r'--[^\n]*', _quotes);
 final RegExp _css = _build(r'/\*[\s\S]*?(?:\*/|$)', _quotes);
 final RegExp _data = _build(r'(?!)', _quotes);
 final RegExp _markup =
@@ -51,8 +53,39 @@ final RegExp _markup =
 final RegExp _inTag = RegExp(
     r'''(?<string>"[^"]*"?|'[^']*'?)|(?<open></?[A-Za-z!][\w-]*|/?>)|(?<attribute>[A-Za-z_:][\w:.-]*)''');
 
+// Keywords and common names of each language, for suggestions.
+const Map<String, String> _suggested = {
+  'js':
+      'async await break case catch class const continue default delete else export extends finally for from function if import instanceof let new return static super switch this throw try typeof var while yield console log require module exports length push',
+  'ts':
+      'async await break case catch class const continue default else enum export extends finally for from function if implements import interface let new private protected public readonly return static switch this throw try type typeof var while console log string number boolean unknown never length push',
+  'dart':
+      'abstract async await break case catch class const continue default else enum extends final finally for if implements import late mixin new required return static super switch this throw try var void while with yield String int double bool List Map Set Future print override',
+  'java':
+      'abstract boolean break byte case catch char class continue default double else enum extends final finally float for if implements import instanceof int interface long new package private protected public return short static super switch this throw throws try var void while String System out println length',
+  'c':
+      'auto break case char const continue default do double else enum extern float for goto if include define int long return short signed sizeof static struct switch typedef union unsigned void volatile while printf scanf strlen malloc free NULL',
+  'cpp':
+      'auto bool break case catch char class const continue default delete double else enum float for if include int long namespace new private protected public return short sizeof static struct switch template this throw try typename using virtual void while std cout cin endl string vector nullptr',
+  'cs':
+      'abstract async await bool break case catch char class const continue default double else enum finally float for foreach if in int interface internal long namespace new override private protected public readonly return static string struct switch this throw try using var virtual void while Console WriteLine ReadLine Length',
+  'kt':
+      'as break catch class continue data do else finally for fun if import in interface is object override package private return super this throw try typealias val var when while println String Int listOf',
+  'go':
+      'break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var string int bool error nil fmt Println Printf len append make',
+  'rs':
+      'as async await break const continue crate else enum extern fn for if impl in let loop match mod move mut pub ref return self static struct super trait type unsafe use where while String Vec Option Result Some None println format',
+  'rb':
+      'alias and begin break case class def defined do else elsif end ensure for if in module next nil not or redo rescue retry return self super then undef unless until when while yield puts require attr_accessor each length',
+  'php':
+      'abstract array as break case catch class const continue default echo else elseif extends final finally fn for foreach function global if implements include interface namespace new private protected public require return static switch this throw trait try use while strlen count',
+  'lua':
+      'and break do else elseif end for function goto if in local nil not or repeat return then until while print ipairs pairs require table string insert',
+};
+
 // The words of a file's language, for suggestions. null if it is not code.
 Set<String>? languageWords(String path) {
+  if (isSpokenCode(path)) return wordsFor(path).keys.toSet();
   final end = path.toLowerCase().split('.').last;
   switch (end) {
     case 'py':
@@ -60,9 +93,19 @@ Set<String>? languageWords(String path) {
     case 'bpy':
       // The words of the installed language add-ons.
       return pythonWords().keys.toSet();
-    case 'dart' || 'js' || 'ts' || 'java' || 'c' || 'h' || 'cpp' || 'cs' ||
-          'kt' || 'go' || 'rs':
-      return {..._codeKeywords, ..._constants};
+    case 'brs':
+      return rustWords().keys.toSet();
+    case 'js' || 'mjs' || 'cjs':
+      return {..._words(_suggested['js']!), ..._constants};
+    case 'ts' || 'mts' || 'cts':
+      return {..._words(_suggested['ts']!), ..._constants};
+    case 'h':
+      return {..._words(_suggested['c']!), ..._constants};
+    case 'cc' || 'cxx':
+      return {..._words(_suggested['cpp']!), ..._constants};
+    case 'dart' || 'java' || 'c' || 'cpp' || 'cs' || 'kt' || 'go' || 'rs' ||
+          'rb' || 'php' || 'lua':
+      return {..._words(_suggested[end]!), ..._constants};
     case 'html' || 'htm' || 'css' || 'json' || 'yaml' || 'yml' || 'ps1':
       return const {};
     default:
@@ -130,7 +173,7 @@ class CodeController extends TextEditingController {
     if (text.length > most) {
       return TextSpan(
           style: style,
-          children: _marked(_underlined([TextSpan(text: text)])));
+          children: _tabbed(_marked(_underlined([TextSpan(text: text)]))));
     }
     final addOns = installedAddOns.value;
     if (!identical(text, _doneText) ||
@@ -141,7 +184,25 @@ class CodeController extends TextEditingController {
       _doneAddOns = addOns;
       _spans = colour(text, path);
     }
-    return TextSpan(style: style, children: _marked(_underlined(_spans)));
+    return TextSpan(
+        style: style, children: _tabbed(_marked(_underlined(_spans))));
+  }
+
+  // A Tab is drawn only as wide as one space, so make it as wide as four.
+  // The text itself is not changed.
+  List<TextSpan> _tabbed(List<TextSpan> spans) {
+    if (!text.contains('\t')) return spans;
+    // Three more spaces of Consolas at size 14.
+    const extra = 3 * 7.7;
+    return _restyle(
+        spans,
+        [
+          for (var at = text.indexOf('\t');
+              at >= 0;
+              at = text.indexOf('\t', at + 1))
+            TextRange(start: at, end: at + 1),
+        ],
+        (style, _) => style.copyWith(letterSpacing: extra));
   }
 
   // A red wavy line under each line that has an error.
@@ -238,7 +299,8 @@ TextSpan _paint(String words, [Color? color]) => TextSpan(
     text: words, style: color == null ? null : TextStyle(color: color));
 
 List<TextSpan> colour(String text, String path) {
-  final end = path.toLowerCase().split('.').last;
+  final real = realEnding(path);
+  final end = real ?? path.toLowerCase().split('.').last;
   if (end == 'html' || end == 'htm' || end == 'xml' || end == 'svg') {
     return _colourMarkup(text);
   }
@@ -259,9 +321,21 @@ List<TextSpan> colour(String text, String path) {
         };
       }
     case 'dart' || 'js' || 'ts' || 'java' || 'c' || 'h' || 'cpp' || 'cs' ||
-          'kt' || 'go' || 'rs':
+          'kt' || 'go':
       pattern = _cLike;
       keywords = _codeKeywords;
+    case 'rs' || 'brs':
+      pattern = _cLike;
+      keywords = _words(_suggested['rs']!);
+      if (end == 'brs') {
+        spoken = {
+          for (final entry in rustWords().entries)
+            plain(entry.key): entry.value,
+        };
+      }
+    case 'php' || 'rb' || 'lua':
+      pattern = end == 'rb' ? _python : (end == 'lua' ? _lua : _cLike);
+      keywords = _words(_suggested[end]!);
     case 'css':
       pattern = _css;
     case 'json':
@@ -271,6 +345,12 @@ List<TextSpan> colour(String text, String path) {
       yamlLike = true;
     default:
       return [_paint(text)];
+  }
+
+  if (real != null) {
+    spoken = {
+      for (final entry in wordsFor(path).entries) plain(entry.key): entry.value,
+    };
   }
 
   final spans = <TextSpan>[];
@@ -292,13 +372,16 @@ List<TextSpan> colour(String text, String path) {
       color = _number;
     } else {
       // A Hindi or other word is coloured like the Python word it means.
-      final real =
+      final meaning =
           spoken.isEmpty ? piece : spoken[plain(piece)] ?? piece;
-      if (_constants.contains(real)) {
+      if (_constants.contains(meaning) || meaning == 'nil' ||
+          meaning == 'nullptr' || meaning == 'NULL') {
         color = _constant;
-      } else if (!yamlLike && keywords.contains(real)) {
+      } else if (!yamlLike &&
+          (keywords.contains(meaning) ||
+              (real != null && meaning != piece))) {
         color = _keyword;
-      } else if (builtins.contains(real) ||
+      } else if (builtins.contains(meaning) ||
           (found.end < text.length && text[found.end] == '(')) {
         color = _call;
       }

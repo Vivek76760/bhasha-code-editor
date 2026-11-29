@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'commands.dart';
+import 'spoken.dart';
 import 'theme.dart';
 
 // A piece of ready-made code.
@@ -25,6 +26,23 @@ const Set<String> allowedPython = {
   'dict', 'set', 'tuple', 'sum', 'max', 'min', 'round', 'abs', 'sorted',
   'enumerate', 'zip', 'type',
 };
+
+// Hindi (or other) word -> meaning, for the other computer languages.
+Map<String, String> codeWords() =>
+    {for (final addOn in installedAddOns.value) ...addOn.code};
+
+// The Rust words an add-on may give names to.
+const Set<String> allowedRust = {
+  'as', 'async', 'await', 'break', 'const', 'continue', 'crate', 'dyn',
+  'else', 'enum', 'extern', 'false', 'fn', 'for', 'if', 'impl', 'in', 'let',
+  'loop', 'match', 'mod', 'move', 'mut', 'pub', 'ref', 'return', 'self',
+  'Self', 'static', 'struct', 'super', 'trait', 'true', 'type', 'unsafe',
+  'use', 'where', 'while', 'Some', 'None', 'Ok', 'Err', 'String', 'Vec',
+};
+
+// All Rust words from the installed add-ons.
+Map<String, String> rustWords() =>
+    {for (final addOn in installedAddOns.value) ...addOn.rust};
 
 // All Hindi Python words from the installed add-ons.
 Map<String, String> pythonWords() =>
@@ -55,7 +73,17 @@ Runner? runnerFor(String path) {
 // One installed add-on: a small text file with snippets or commands.
 class AddOn {
   AddOn(this.file, this.name, this.description, this.snippets, this.commands,
-      this.words, this.languages, this.runners);
+      this.words, this.languages, this.runners,
+      {this.rust = const {},
+      this.rustLanguages = const [],
+      this.code = const {}});
+
+  // Indian word -> meaning, such as "if" or "def".
+  final Map<String, String> code;
+
+  // Hindi (or other) word -> Rust word.
+  final Map<String, String> rust;
+  final List<String> rustLanguages;
 
   final List<Runner> runners;
 
@@ -90,7 +118,11 @@ class AddOn {
     // The table form: each row is a Python word, then one word per language.
     final rowList = data['rows'] ?? const [];
     final runnerList = data['runners'] ?? const [];
-    if (runnerList is! List ||
+    final rustList = data['rust_rows'] ?? const [];
+    final codeList = data['code_rows'] ?? const [];
+    if (codeList is! List ||
+        rustList is! List ||
+        runnerList is! List ||
         snippetList is! List ||
         commandList is! List ||
         wordList is! Map ||
@@ -99,6 +131,8 @@ class AddOn {
             commandList.isEmpty &&
             wordList.isEmpty &&
             rowList.isEmpty &&
+            rustList.isEmpty &&
+            codeList.isEmpty &&
             runnerList.isEmpty)) {
       throw const FormatException('this is not an add-on file');
     }
@@ -154,6 +188,38 @@ class AddOn {
         if ('$cell'.isNotEmpty) addWord('$cell', row.first);
       }
     }
+    final rust = <String, String>{};
+    for (final row in rustList) {
+      if (row is! List || row.isEmpty || !allowedRust.contains(row.first)) {
+        throw const FormatException('a Rust row is not correct');
+      }
+      for (final cell in row.skip(1)) {
+        final spoken = '$cell';
+        if (spoken.isEmpty) continue;
+        final before = rust[spoken];
+        if (before != null && before != row.first) {
+          throw FormatException('"$spoken" has two meanings');
+        }
+        rust[spoken] = row.first as String;
+      }
+    }
+    final code = <String, String>{};
+    for (final row in codeList) {
+      if (row is! List || row.isEmpty) {
+        throw const FormatException('a row of the table is not complete');
+      }
+      // A meaning this version does not know is left out.
+      if (!allowedMeanings.contains(row.first)) continue;
+      for (final cell in row.skip(1)) {
+        final spoken = '$cell';
+        if (spoken.isEmpty) continue;
+        final before = code[spoken];
+        if (before != null && before != row.first) {
+          throw FormatException('"$spoken" has two meanings');
+        }
+        code[spoken] = row.first as String;
+      }
+    }
     final runners = <Runner>[];
     for (final item in runnerList) {
       if (item is! Map ||
@@ -165,7 +231,9 @@ class AddOn {
       final run = (item['run'] as String).trim();
       if (!RegExp(r'^[a-z0-9]{1,10}$').hasMatch(kind) ||
           kind == 'py' ||
-          kind == 'bpy') {
+          kind == 'bpy' ||
+          kind == 'brs' ||
+          spokenEndings.containsKey(kind)) {
         throw const FormatException('this file ending is not allowed');
       }
       if (run.length > 200 ||
@@ -181,7 +249,13 @@ class AddOn {
         : const <String>[];
     return AddOn(file, data['name'] as String,
         '${data['description'] ?? ''}', snippets, commands, words, languages,
-        runners);
+        runners,
+        rust: rust,
+        code: code,
+        rustLanguages: [
+          if (data['rust_columns'] is List)
+            for (final name in (data['rust_columns'] as List).skip(1)) '$name',
+        ]);
   }
 }
 
@@ -235,6 +309,14 @@ class ExtensionsView extends StatefulWidget {
 }
 
 class _ExtensionsViewState extends State<ExtensionsView> {
+  final ScrollController scrolling = ScrollController();
+
+  @override
+  void dispose() {
+    scrolling.dispose();
+    super.dispose();
+  }
+
   Future<void> install() async {
     try {
       final chosen = await picker.openFile(acceptedTypeGroups: const [
@@ -296,7 +378,11 @@ class _ExtensionsViewState extends State<ExtensionsView> {
   }
 
   Widget list(List<AddOn> installed) {
-    return ListView(
+    return Scrollbar(
+        controller: scrolling,
+        thumbVisibility: true,
+        child: ListView(
+      controller: scrolling,
       children: [
         const Padding(
           padding: EdgeInsets.fromLTRB(10, 12, 10, 8),
@@ -346,6 +432,19 @@ class _ExtensionsViewState extends State<ExtensionsView> {
                   title: Text('${addOn.words.length} words for .bpy files'),
                   subtitle: Text(addOn.languages.join(', ')),
                 ),
+              if (addOn.rust.isNotEmpty)
+                ListTile(
+                  dense: true,
+                  title: Text('${addOn.rust.length} words for .brs files'),
+                  subtitle: Text(addOn.rustLanguages.join(', ')),
+                ),
+              if (addOn.code.isNotEmpty)
+                ListTile(
+                  dense: true,
+                  title: Text('${addOn.code.length} words for other languages'),
+                  subtitle: Text(
+                      [for (final end in spokenEndings.keys) '.$end'].join(' ')),
+                ),
               for (final entry
                   in addOn.words.entries.take(addOn.languages.isEmpty ? 100 : 0))
                 Padding(
@@ -367,6 +466,6 @@ class _ExtensionsViewState extends State<ExtensionsView> {
             ],
           ),
       ],
-    );
+    ));
   }
 }

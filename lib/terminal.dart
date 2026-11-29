@@ -61,6 +61,10 @@ const List<ShellKind> shells = [
   ]),
 ];
 
+// Runs a Flutter app. It reads single keys, so it needs a real terminal.
+const ShellKind flutterShell =
+    ShellKind('Flutter', 'cmd.exe', ['/c', 'flutter', 'run']);
+
 // One open tab: its name and the program it runs.
 class Session {
   Session(this.title, this.program, this.folder, this.arguments,
@@ -91,7 +95,11 @@ class TerminalPanel extends StatefulWidget {
     required this.maximized,
     required this.onToggleMaximize,
     required this.onHide,
+    this.beforeReload,
   });
+
+  // Saves changed files before a Flutter app is reloaded.
+  final Future<void> Function(String folder)? beforeReload;
 
   final bool maximized;
   final VoidCallback onToggleMaximize;
@@ -134,6 +142,27 @@ class TerminalPanelState extends State<TerminalPanel> {
     focusCurrent();
   }
 
+  // If the app is already running, restarts it. false if it is not.
+  bool restartFlutter(String folder) {
+    final index = sessions.indexWhere((one) =>
+        one.title == flutterShell.title &&
+        one.folder == folder &&
+        one.send != null);
+    if (index < 0) return false;
+    selectTab(index);
+    sessions[index].send!('R');
+    return true;
+  }
+
+  // Sends one key to the running Flutter app.
+  Future<void> flutterKey(String key) async {
+    final session = sessions[current];
+    // Changed files are saved first, so the app gets the new code.
+    if (key != 'q') await widget.beforeReload?.call(session.folder);
+    session.send?.call(key);
+    focusCurrent();
+  }
+
   // Opens the Output tab for a program.
   void openOutput(ProgramRun run) {
     setState(() {
@@ -169,18 +198,22 @@ class TerminalPanelState extends State<TerminalPanel> {
   }
 
   // Called when a folder is opened: shows a terminal inside that folder.
-  // A single tab that was never used is replaced; used tabs are kept.
+  // PowerShell tabs that were never used are closed, so they do not pile
+  // up and take memory. Used tabs are kept.
   void openInFolder(String folder) {
-    if (sessions.length == 1 &&
-        sessions.first.run == null &&
-        sessions.first.folder == folder) {
-      return;
+    bool unused(Session one) =>
+        one.title == shells.first.title && one.run == null && !one.used;
+    var ready = sessions
+        .indexWhere((one) => unused(one) && one.folder == folder);
+    if (ready < 0) {
+      openShell(shells.first, folder);
+      ready = sessions.length - 1;
     }
-    final spare = sessions.length == 1 && !sessions.first.used
-        ? sessions.first
-        : null;
-    openShell(shells.first, folder);
-    if (spare != null) closeTab(sessions.indexOf(spare));
+    final keep = sessions[ready];
+    for (final one in [...sessions]) {
+      if (one != keep && unused(one)) closeTab(sessions.indexOf(one));
+    }
+    selectTab(sessions.indexOf(keep));
   }
 
   void selectTab(int index) {
@@ -248,6 +281,24 @@ class TerminalPanelState extends State<TerminalPanel> {
                   ],
                 ),
               ),
+              if (sessions.isNotEmpty &&
+                  sessions[current].title == flutterShell.title) ...[
+                smallButton(Icons.flash_on, 'Hot reload',
+                    () => flutterKey('r')),
+                smallButton(Icons.restart_alt, 'Hot restart',
+                    () => flutterKey('R')),
+                smallButton(Icons.stop, 'Quit the app',
+                    () => flutterKey('q')),
+                const SizedBox(width: 10),
+              ],
+              if (sessions.isNotEmpty &&
+                  sessions[current].run?.reload != null) ...[
+                smallButton(Icons.flash_on, 'Hot reload',
+                    () => sessions[current].run?.reload?.call(false)),
+                smallButton(Icons.restart_alt, 'Hot restart',
+                    () => sessions[current].run?.reload?.call(true)),
+                const SizedBox(width: 10),
+              ],
               smallButton(Icons.add, 'New PowerShell',
                   () => openShell(shells.first)),
               PopupMenuButton<ShellKind>(
@@ -359,6 +410,9 @@ class _TerminalTabState extends State<TerminalTab> {
 
       shell.exitCode.then((code) {
         widget.session.send = null;
+        // Nothing is there to read what is typed now.
+        terminal.onOutput = null;
+        terminal.onResize = null;
         terminal.write('\r\nShell closed (code $code)\r\n');
       });
 

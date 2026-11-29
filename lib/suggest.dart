@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'commands.dart' show plain;
 import 'highlight.dart';
+import 'smart.dart';
 import 'theme.dart';
 
 final RegExp _anyWord =
@@ -21,7 +22,8 @@ class Suggestions {
 
 // The words of the last text, so they are not collected twice.
 String? _counted;
-Set<String> _inFile = {};
+Map<String, int> _inFile = {}; // word -> how often it is used
+Set<String> _afterDot = {};
 
 // Suggests words from the file itself and from the language.
 Suggestions suggest(CodeController code) {
@@ -35,6 +37,13 @@ Suggestions suggest(CodeController code) {
     return Suggestions.none;
   }
   final cursor = selection.start;
+  // The language server's words, when they are for exactly this place.
+  if (smartHelp.on &&
+      smartHelp.words.isNotEmpty &&
+      smartHelp.forCursor == cursor &&
+      smartHelp.forText == text) {
+    return Suggestions(smartHelp.start, smartHelp.words);
+  }
   // Not in the middle of a word.
   if (cursor < text.length &&
       _anyWord.matchAsPrefix(text.substring(cursor, cursor + 1)) != null) {
@@ -47,15 +56,35 @@ Suggestions suggest(CodeController code) {
 
   if (!identical(text, _counted)) {
     _counted = text;
-    _inFile = {for (final found in _anyWord.allMatches(text)) found[0]!};
+    _inFile = {};
+    _afterDot = {};
+    for (final found in _anyWord.allMatches(text)) {
+      final word = found[0]!;
+      _inFile[word] = (_inFile[word] ?? 0) + 1;
+      if (found.start > 0 && text[found.start - 1] == '.') {
+        _afterDot.add(word);
+      }
+    }
   }
-  final matches = <String>{
-    for (final word in {..._inFile, ...known})
-      if (word != typed[0] && plain(word).startsWith(begin)) word,
-  }.toList()
-    ..sort((a, b) =>
-        a.length != b.length ? a.length - b.length : a.compareTo(b));
-  return Suggestions(from + typed.start, matches.take(8).toList());
+  final start = from + typed.start;
+  // The word being typed does not count as already used.
+  int uses(String word) =>
+      (_inFile[word] ?? 0) - (word == typed[0] ? 1 : 0);
+  List<String> fitting(Iterable<String> words) => [
+        for (final word in words)
+          if (word != typed[0] && plain(word).startsWith(begin)) word,
+      ];
+  // After a dot, the names used after dots come first.
+  var matches = start > 0 && text[start - 1] == '.'
+      ? fitting(_afterDot)
+      : <String>[];
+  if (matches.isEmpty) matches = fitting({..._inFile.keys, ...known});
+  matches.sort((a, b) {
+    final more = uses(b) - uses(a);
+    if (more != 0) return more;
+    return a.length != b.length ? a.length - b.length : a.compareTo(b);
+  });
+  return Suggestions(start, matches.take(8).toList());
 }
 
 // A strip under the file with words to click.
@@ -75,9 +104,9 @@ class SuggestBar extends StatelessWidget {
         decoration: BoxDecoration(
           border: Border(top: BorderSide(color: accent.withAlpha(60))),
         ),
-        child: ValueListenableBuilder<TextEditingValue>(
-          valueListenable: code,
-          builder: (context, _, __) {
+        child: AnimatedBuilder(
+          animation: Listenable.merge([code, smartHelp]),
+          builder: (context, _) {
             final words = suggest(code).words;
             if (words.isEmpty) {
               return const Align(

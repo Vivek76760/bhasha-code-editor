@@ -8,6 +8,7 @@ import 'package:file_selector/file_selector.dart' as picker;
 import 'debug_c.dart';
 import 'debug_dart.dart';
 import 'debug_dotnet.dart';
+import 'debug_flutter.dart';
 import 'debug_go.dart';
 import 'debug_java.dart';
 import 'debug_link.dart';
@@ -22,9 +23,14 @@ import 'extensions.dart';
 import 'git_panel.dart';
 import 'git_push.dart';
 import 'output.dart';
+import 'project.dart';
+import 'remote.dart';
+import 'rust_words.dart';
 import 'search.dart';
+import 'spoken.dart';
 import 'terminal.dart';
 import 'theme.dart';
+import 'trust.dart';
 
 void main() {
   loadAddOns();
@@ -129,9 +135,22 @@ class _HomePageState extends State<HomePage> {
       if (yes != true || !mounted) return;
       allowedRuns.add(runner.command);
     }
+    String? copy;
+    if (isSpokenCode(path)) {
+      if (wordsFor(path).isEmpty) {
+        notice('Install the Indian code words add-on first (puzzle icon).');
+        return;
+      }
+      try {
+        copy = writeCopy(path);
+      } on FileSystemException catch (e) {
+        notice('Could not read the file: ${e.message}');
+        return;
+      }
+    }
     final parts = [
       for (final part in runner.command.split(' '))
-        if (part.isNotEmpty) part == '{file}' ? name : part,
+        if (part.isNotEmpty) part == '{file}' ? copy ?? name : part,
     ];
     setState(() => showTerminal = true);
     final panel = terminals.currentState;
@@ -139,8 +158,12 @@ class _HomePageState extends State<HomePage> {
     panel.closeNamed('Output');
     final run = ProgramRun(isCommand: true)
       ..onClose = () => otherChanges.value++;
+    if (copy != null) run.rename = shownNames(path, copy);
     other = run;
     panel.openOutput(run);
+    if (debugger.breakpoints[path]?.isNotEmpty ?? false) {
+      run.add('Running to the end. Red dots are ignored.\n');
+    }
     run.start(parts.first, parts.sublist(1), runFolder, const {},
         () => otherChanges.value++);
     otherChanges.value++;
@@ -185,7 +208,11 @@ class _HomePageState extends State<HomePage> {
       case 'dart':
         return const Runner('dart', 'dart {file}');
       case 'java':
-        return const Runner('java', 'java {file}');
+        // Indian letters show correctly with these.
+        return const Runner(
+            'java',
+            'java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 '
+                '-Dstderr.encoding=UTF-8 {file}');
     }
     return null;
   }
@@ -201,7 +228,7 @@ class _HomePageState extends State<HomePage> {
 
   // debug: false runs a Python program without stopping.
   Future<void> startDebug({bool debug = true}) async {
-    if (anythingRunning) return;
+    if (anythingRunning || onServer()) return;
     final state = editor.currentState;
     final path = state?.path;
     final language = path == null ? null : debugLanguage(path);
@@ -216,18 +243,55 @@ class _HomePageState extends State<HomePage> {
         return;
       }
     }
+    if (isSpokenRust(path) && rustWords().isEmpty) {
+      notice('Install the Rust words add-on first (puzzle icon).');
+      return;
+    }
+    if (isSpokenCode(path) && wordsFor(path).isEmpty) {
+      notice('Install the Indian code words add-on first (puzzle icon).');
+      return;
+    }
     if (state.changed && !await state.save(check: false)) return;
     if (!mounted) return;
+    final project = findProject(path);
+    if (project != null) {
+      if (project.kind == 'flutter') {
+        if (debug) {
+          await debugFlutter(project, path);
+        } else {
+          await runProject(project);
+        }
+        return;
+      }
+      if (!await trustProject(project) || !mounted) return;
+      if (!await state.saveUnder(project.folder) || !mounted) return;
+      if (anythingRunning) return;
+    }
+    debugging = project;
+    // A file in Indian words is run as a copy in the usual words.
+    var program = path;
+    if (isSpokenCode(path)) {
+      try {
+        program = writeCopy(path);
+      } on FileSystemException catch (e) {
+        notice('Could not read the file: ${e.message}');
+        return;
+      }
+      debugger.useCopy(path, program);
+    } else {
+      debugger.useCopy(null, null);
+    }
     showSideView(1);
     setState(() => showTerminal = true);
     terminals.currentState?.closeNamed('Output');
     var scriptFolder = path.substring(0, path.lastIndexOf('\\'));
+    if (project != null) scriptFolder = project.runFolder;
     if (scriptFolder.endsWith(':')) scriptFolder = '$scriptFolder\\';
     if (const {'python', 'java', 'kotlin', 'c', 'rust', 'ruby'}
         .contains(language)) {
-      await debugWithHelper(path, language, scriptFolder, debug);
+      await debugWithHelper(program, language, scriptFolder, debug);
     } else {
-      await debugWithTool(path, language, scriptFolder, debug);
+      await debugWithTool(program, language, scriptFolder, debug);
     }
   }
 
@@ -267,6 +331,20 @@ class _HomePageState extends State<HomePage> {
       }
       gdb = found;
     }
+    // A .brs program is given to the helper already in Rust words.
+    var rustSource = const <String, String>{};
+    if (isSpokenRust(path)) {
+      try {
+        rustSource = {
+          'rust_source':
+              translateRust(File(path).readAsStringSync(), rustWords()),
+        };
+      } on FileSystemException catch (e) {
+        notice('Could not read the file: ${e.message}');
+        return;
+      }
+      if (!mounted) return;
+    }
     await debugger.start(
       path,
       (helper, environment) {
@@ -279,7 +357,10 @@ class _HomePageState extends State<HomePage> {
         }
 
         final run = ProgramRun(killAll: java || c)..onClose = ended;
+        final original = debugger.original;
+        if (original != null) run.rename = shownNames(original, path);
         panel.openOutput(run);
+        sayMode(run, language, pauseFirst);
         run.start(
             c
                 ? gdb
@@ -291,6 +372,12 @@ class _HomePageState extends State<HomePage> {
             {
               ...environment,
               if (c) ...gccEnvironment(gdb),
+              // Files are still read from the person's own folder.
+              if (debugger.original != null) 'BHASHA_CWD': scriptFolder,
+              if (debugging?.kind == 'cargo') ...{
+                'BHASHA_PROJECT': debugging!.folder,
+                'BHASHA_CWD': debugging!.folder,
+              },
               if (kotlin) 'BHASHA_KOTLIN': kotlinHome,
             }, () {
           // The helper ended before it ever connected.
@@ -298,7 +385,7 @@ class _HomePageState extends State<HomePage> {
         });
       },
       pauseFirst: pauseFirst,
-      words: language == 'python' ? pythonWords() : const {},
+      words: language == 'python' ? pythonWords() : rustSource,
       name: language,
       helperName: c
           ? 'bhasha_gdb.py'
@@ -332,7 +419,11 @@ class _HomePageState extends State<HomePage> {
     if (csharp) {
       final found = await findNetcoredbg();
       dotnet = await findDotnet();
-      environment = dotnetEnvironment(dotnet);
+      // The waiting code stays quiet unless we are the ones running it.
+      environment = {
+        ...dotnetEnvironment(dotnet),
+        'BHASHA_CS_WAIT': '1',
+      };
       if (!mounted) return;
       if (found == null) {
         notice('C# needs the .NET SDK and netcoredbg, '
@@ -350,12 +441,14 @@ class _HomePageState extends State<HomePage> {
             : php
                 ? PhpDebug(debugger, path, pauseFirst: pauseFirst)
                 : go
-            ? GoDebug(debugger, path, pauseFirst: pauseFirst)
+            ? GoDebug(debugger, path,
+                pauseFirst: pauseFirst, project: debugging?.folder)
             : csharp
                 ? DotnetDebug(debugger, path,
                     dotnet: dotnet,
                     netcoredbg: netcoredbg,
-                    pauseFirst: pauseFirst)
+                    pauseFirst: pauseFirst,
+                    projectFile: debugging?.file)
                 : DartDebug(debugger, path);
     if (!debugger.attach(tool, language)) {
       tool.close();
@@ -386,10 +479,16 @@ class _HomePageState extends State<HomePage> {
       ..onClose = () {
         if (debugger.backend == tool) debugger.stop();
       };
+    final original = debugger.original;
+    if (original != null) run.rename = shownNames(original, path);
     tool.kill = run.stop;
     tool.markFailed = () => run.failed = true;
-    if (tool is LuaDebug) tool.tell = run.write;
+    if (tool is LuaDebug) {
+      tool.tell = run.write;
+      run.inputTaken = true;
+    }
     panel.openOutput(run);
+    sayMode(run, language, pauseFirst);
     if (tool is DotnetDebug) {
       // C# is built first, then started.
       run.add('Building...\n');
@@ -420,9 +519,191 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  // Which device to run on. Asks only when there is more than one.
+  Future<FlutterDevice?> pickDevice(List<FlutterDevice> devices) async {
+    if (devices.length < 2) return devices.isEmpty ? null : devices.first;
+    return showDialog<FlutterDevice>(
+      context: context,
+      builder: (dialog) => SimpleDialog(
+        title: const Text('Run the app on'),
+        children: [
+          for (final device in devices)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(dialog, device),
+              child: Text(device.name),
+            ),
+        ],
+      ),
+    );
+  }
+
+  bool findingDevice = false;
+
+  Future<void> debugFlutter(Project project, String path) async {
+    final state = editor.currentState;
+    if (state == null || findingDevice) return;
+    if (!await trustProject(project) || !mounted) return;
+    if (!await state.saveUnder(project.folder) || !mounted) return;
+    findingDevice = true;
+    notice('Looking for devices...');
+    FlutterDevice? device;
+    try {
+      final devices = await flutterDevices(project.folder);
+      if (!mounted) return;
+      if (devices.isEmpty) {
+        notice('No device for this app. Connect a phone, or check '
+            'with: flutter devices');
+        return;
+      }
+      device = await pickDevice(devices);
+    } catch (e) {
+      if (mounted) notice('Could not look for devices: $e');
+      return;
+    } finally {
+      findingDevice = false;
+    }
+    if (device == null || !mounted || anythingRunning) return;
+    showSideView(1);
+    setState(() => showTerminal = true);
+    final panel = terminals.currentState;
+    if (panel == null) return;
+    // The same app must not be built twice at once.
+    panel.closeNamed(flutterShell.title);
+    panel.closeNamed('Output');
+    debugger.useCopy(null, null);
+    final separator = Platform.pathSeparator;
+    final main = '${project.folder}${separator}lib${separator}main.dart';
+    final run = ProgramRun()..inputTaken = true;
+    final tool = FlutterDebug(
+        debugger,
+        project.folder,
+        File(main).existsSync() ? 'lib${separator}main.dart' : path,
+        device.id,
+        run);
+    if (!debugger.attach(tool, 'dart')) return;
+    run
+      ..onClose = () {
+        if (debugger.backend == tool) debugger.stop();
+      }
+      ..reload = (restart) async {
+        if (!await state.saveUnder(project.folder)) return;
+        tool.reload(restart);
+      };
+    panel.openOutput(run);
+    run.add('Debugging ${project.name} on ${device.name}.\n'
+        'The first build can take a few minutes.\n');
+    await tool.start();
+  }
+
+  // The project being debugged now.
+  Project? debugging;
+
+  // Building a project runs its own scripts, so ask first.
+  Future<bool> trustProject(Project project) async {
+    if (isTrustedFolder(project.folder)) return true;
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Do you trust this project?'),
+        content: Text('${project.folder}\n\n'
+            'Building a project can run scripts that are inside it. '
+            'Say yes only if you know where it came from.'),
+        actions: [
+          TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('No')),
+          TextButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('Yes, I trust it')),
+        ],
+      ),
+    );
+    if (yes != true || !mounted) return false;
+    trustFolder(project.folder);
+    return true;
+  }
+
+  bool dotsInProject(Project project) =>
+      debugger.breakpoints.entries.any((one) =>
+          one.value.isNotEmpty && insideFolder(one.key, project.folder));
+
+  // Runs a whole project without stopping.
+  Future<void> runProject(Project project) async {
+    if (anythingRunning) {
+      notice('A program is already running. Press Stop first.');
+      return;
+    }
+    final state = editor.currentState;
+    if (state == null || !await trustProject(project) || !mounted) return;
+    if (!await state.saveUnder(project.folder) || !mounted) return;
+    setState(() => showTerminal = true);
+    final panel = terminals.currentState;
+    if (panel == null) return;
+    if (project.kind == 'flutter') {
+      // Pressing play again restarts the running app.
+      if (panel.restartFlutter(project.folder)) return;
+      panel.closeNamed(flutterShell.title);
+      panel.openShell(flutterShell, project.folder);
+      return;
+    }
+    var program = 'cargo';
+    var arguments = const ['run'];
+    var environment = const <String, String>{};
+    if (project.kind == 'go') {
+      environment = await goEnvironment();
+      program = 'go';
+      arguments = const ['run', '.'];
+    }
+    if (project.kind == 'csharp') {
+      program = await findDotnet();
+      environment = dotnetEnvironment(program);
+      final name =
+          project.file.substring(project.file.lastIndexOf('\\') + 1);
+      if (name.contains(RegExp(r'[&|<>^%!"]')) || name.startsWith('-')) {
+        notice('Rename the project file. Its name has a sign that is '
+            'not safe.');
+        return;
+      }
+      arguments = ['run', '--project', name];
+    }
+    if (!mounted || anythingRunning) return;
+    panel.closeNamed('Output');
+    final run = ProgramRun(isCommand: true)
+      ..onClose = () => otherChanges.value++;
+    other = run;
+    panel.openOutput(run);
+    run.add('Project: ${project.name}\n');
+    if (dotsInProject(project)) {
+      run.add('Running to the end. Red dots are ignored.\n');
+    }
+    run.start(program, arguments, project.runFolder, environment,
+        () => otherChanges.value++);
+    otherChanges.value++;
+  }
+
+  // First line of the Output: will this run stop or not?
+  void sayMode(ProgramRun run, String language, bool stopping) {
+    final file = debugger.original ?? editor.currentState?.path;
+    final dots = debugger.breakpoints[file]?.isNotEmpty ?? false;
+    if (stopping) {
+      run.add(debugger.breaksFor(language).isNotEmpty
+          ? 'Stopping at your red dots.\n'
+          : 'Debug mode.\n');
+    } else if (dots) {
+      run.add('Running to the end. Red dots are ignored.\n');
+    }
+  }
+
   // Run without stopping.
   void runOnly() {
+    if (onServer()) return;
     final path = editor.currentState?.path;
+    final project = path == null ? null : findProject(path);
+    if (project != null) {
+      runProject(project);
+      return;
+    }
     if (path != null) {
       final added = runnerFor(path);
       if (added != null) {
@@ -440,6 +721,27 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     startDebug(debug: false);
+  }
+
+  // The play button: stops at red dots if the open file has any,
+  // and continues when paused.
+  void playKey() {
+    if (debugger.status == DebugStatus.paused) {
+      debugger.command('continue');
+      return;
+    }
+    if (anythingRunning) return;
+    final path = editor.currentState?.path;
+    final project = path == null ? null : findProject(path);
+    // In a project, a red dot in any of its files counts.
+    final dots = project == null
+        ? (debugger.breakpoints[path]?.isNotEmpty ?? false)
+        : dotsInProject(project);
+    if (path != null && debugLanguage(path) != null && dots) {
+      startDebug();
+    } else {
+      runOnly();
+    }
   }
 
   // F5 starts, or continues when paused.
@@ -598,6 +900,33 @@ class _HomePageState extends State<HomePage> {
     if (await editor.currentState?.saveAs(path) ?? false) reload();
   }
 
+  // Files on a server, and a terminal logged in to it.
+  Future<void> openRemote() async {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => RemoteDialog(
+        onOpen: openFile,
+        onTerminal: (server) {
+          // The terminal does not add quotes, and a path may have spaces.
+          final key = server.keyFile;
+          newTerminal(ShellKind('SSH', 'ssh.exe', [
+            if (server.port.isNotEmpty) ...['-p', server.port],
+            if (key.isNotEmpty) ...['-i', '"$key"'],
+            server.host,
+          ]));
+        },
+      ),
+    );
+  }
+
+  bool onServer() {
+    final path = editor.currentState?.path;
+    if (path == null || !isRemote(path)) return false;
+    notice('This file is on a server. Run it in the SSH terminal.');
+    return true;
+  }
+
   void newTerminal(ShellKind shell) {
     setState(() => showTerminal = true);
     terminals.currentState?.openShell(shell);
@@ -617,6 +946,47 @@ class _HomePageState extends State<HomePage> {
     return SubmenuButton(menuChildren: children, child: Text(title));
   }
 
+  void toggleSide() => setState(() => showSide = !showSide);
+
+  void toggleTerminal() => setState(() => showTerminal = !showTerminal);
+
+  void toggleMaximized() => setState(() {
+        showTerminal = true;
+        terminalMaximized = !terminalMaximized;
+      });
+
+  static const List<LogicalKeyboardKey> shellKeys = [
+    LogicalKeyboardKey.digit1,
+    LogicalKeyboardKey.digit2,
+    LogicalKeyboardKey.digit3,
+    LogicalKeyboardKey.digit4,
+    LogicalKeyboardKey.digit5,
+    LogicalKeyboardKey.digit6,
+  ];
+
+  // The keys shown in the menus that are not handled anywhere else.
+  Map<ShortcutActivator, VoidCallback> menuKeys() {
+    SingleActivator ctrl(LogicalKeyboardKey key, [bool shift = false]) =>
+        SingleActivator(key, control: true, shift: shift);
+    return {
+      ctrl(LogicalKeyboardKey.keyN): () => newItem(isFolder: false),
+      ctrl(LogicalKeyboardKey.keyN, true): () => newItem(isFolder: true),
+      ctrl(LogicalKeyboardKey.keyO): askFile,
+      ctrl(LogicalKeyboardKey.keyO, true): askFolder,
+      ctrl(LogicalKeyboardKey.keyR, true): openRemote,
+      ctrl(LogicalKeyboardKey.keyW, true): showThisPc,
+      ctrl(LogicalKeyboardKey.keyS, true): saveAs,
+      ctrl(LogicalKeyboardKey.keyG, true): showPush,
+      ctrl(LogicalKeyboardKey.keyQ): () => ServicesBinding.instance
+          .exitApplication(AppExitType.cancelable),
+      ctrl(LogicalKeyboardKey.keyB): toggleSide,
+      ctrl(LogicalKeyboardKey.keyJ): toggleTerminal,
+      ctrl(LogicalKeyboardKey.keyJ, true): toggleMaximized,
+      for (var i = 0; i < shells.length && i < shellKeys.length; i++)
+        ctrl(shellKeys[i]): () => newTerminal(shells[i]),
+    };
+  }
+
   Widget menus() {
     return MenuBar(
       style: const MenuStyle(
@@ -626,19 +996,21 @@ class _HomePageState extends State<HomePage> {
       ),
       children: [
         menu('File', [
-          item('New File', () => newItem(isFolder: false)),
-          item('New Folder', () => newItem(isFolder: true)),
-          item('Open File', askFile),
-          item('Open Folder', askFolder),
-          item('Close Folder (This PC)', showThisPc),
+          item('New File', () => newItem(isFolder: false), 'Ctrl+N'),
+          item('New Folder', () => newItem(isFolder: true), 'Ctrl+Shift+N'),
+          item('Open File', askFile, 'Ctrl+O'),
+          item('Open from Server (SSH)', openRemote, 'Ctrl+Shift+R'),
+          item('Open Folder', askFolder, 'Ctrl+Shift+O'),
+          item('Close Folder (This PC)', showThisPc, 'Ctrl+Shift+W'),
           item('Save', () => editor.currentState?.save(), 'Ctrl+S'),
-          item('Save As', saveAs),
-          item('Close File', () => editor.currentState?.closeFile()),
-          item('Push to GitHub', showPush),
+          item('Save As', saveAs, 'Ctrl+Shift+S'),
+          item('Close File', () => editor.currentState?.closeFile(), 'Ctrl+W'),
+          item('Push to GitHub', showPush, 'Ctrl+Shift+G'),
           item(
               'Exit',
               () => ServicesBinding.instance
-                  .exitApplication(AppExitType.cancelable)),
+                  .exitApplication(AppExitType.cancelable),
+              'Ctrl+Q'),
         ]),
         menu('Edit', [
           item('Undo', () => editor.currentState?.undo(), 'Ctrl+Z'),
@@ -646,6 +1018,10 @@ class _HomePageState extends State<HomePage> {
           item('Cut', () => editor.currentState?.copy(cut: true), 'Ctrl+X'),
           item('Copy', () => editor.currentState?.copy(), 'Ctrl+C'),
           item('Paste', () => editor.currentState?.paste(), 'Ctrl+V'),
+          item('Rename everywhere',
+              () => editor.currentState?.renameEverywhere(), 'F2'),
+          item('Format code', () => editor.currentState?.format(),
+              'Shift+Alt+F'),
           item('Find and Replace', () => editor.currentState?.openFind(),
               'Ctrl+F'),
           item('Search in all files', showSearch, 'Ctrl+Shift+F'),
@@ -653,16 +1029,10 @@ class _HomePageState extends State<HomePage> {
               'Select All', () => editor.currentState?.selectAll(), 'Ctrl+A'),
         ]),
         menu('View', [
-          item('Show or hide Explorer',
-              () => setState(() => showSide = !showSide)),
-          item('Show or hide Terminal',
-              () => setState(() => showTerminal = !showTerminal)),
-          item(
-              'Maximize or restore Terminal',
-              () => setState(() {
-                    showTerminal = true;
-                    terminalMaximized = !terminalMaximized;
-                  })),
+          item('Show or hide Explorer', toggleSide, 'Ctrl+B'),
+          item('Show or hide Terminal', toggleTerminal, 'Ctrl+J'),
+          item('Maximize or restore Terminal', toggleMaximized,
+              'Ctrl+Shift+J'),
         ]),
         menu('Run', [
           item('Run without stopping', runOnly, 'Ctrl+F5'),
@@ -674,8 +1044,9 @@ class _HomePageState extends State<HomePage> {
           item('Toggle breakpoint', toggleBreakpoint, 'F9'),
         ]),
         menu('Terminal', [
-          for (final shell in shells)
-            item('New ${shell.title}', () => newTerminal(shell)),
+          for (var i = 0; i < shells.length; i++)
+            item('New ${shells[i].title}', () => newTerminal(shells[i]),
+                i < shellKeys.length ? 'Ctrl+${i + 1}' : null),
         ]),
       ],
     );
@@ -890,7 +1261,9 @@ class _HomePageState extends State<HomePage> {
             key: editor,
             runState: runState,
             isRunning: () => anythingRunning,
-            onRun: runOnly,
+            isPaused: () => debugger.status == DebugStatus.paused,
+            onRun: playKey,
+            onNewFile: () => newItem(isFolder: false),
             onDebug: runKey,
             onStop: stopAll,
             canRunOther: (path) => runnerFor(path) != null,
@@ -963,6 +1336,9 @@ class _HomePageState extends State<HomePage> {
                   child: PanelBox(
                     child: TerminalPanel(
                       key: terminals,
+                      beforeReload: (folder) async {
+                        await editor.currentState?.saveUnder(folder);
+                      },
                       folder: folder,
                       maximized: terminalMaximized,
                       onToggleMaximize: () => setState(
@@ -986,6 +1362,10 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     return CallbackShortcuts(
       bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyF,
+            shift: true,
+            alt: true): () => editor.currentState?.format(),
+        ...menuKeys(),
         const SingleActivator(LogicalKeyboardKey.f5): runKey,
         const SingleActivator(LogicalKeyboardKey.f5, control: true): runOnly,
         const SingleActivator(LogicalKeyboardKey.f5, shift: true): stopAll,

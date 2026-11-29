@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show AppExitResponse;
@@ -5,14 +6,21 @@ import 'dart:ui' show AppExitResponse;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'big.dart';
 import 'checker.dart';
 import 'debugger.dart' show debugLanguage;
 import 'extensions.dart';
 import 'find.dart';
+import 'formatter.dart';
 import 'gutter.dart';
 import 'highlight.dart';
+import 'indent.dart';
+import 'smart.dart';
 import 'suggest.dart';
 import 'theme.dart';
+import 'project.dart';
+import 'remote.dart';
+import 'trust.dart';
 
 // Returns the last part of a Windows path.
 String baseName(String path) =>
@@ -21,8 +29,14 @@ String baseName(String path) =>
 
 // One open file. Each has its own text, undo history and cursor.
 class OpenFile {
-  OpenFile(this.path, this.savedText, this.windowsLines, this.hasBom)
+  OpenFile(this.path, this.savedText, this.windowsLines, this.hasBom,
+      {this.big = false})
       : text = CodeController(savedText, path);
+
+  // A file over 1 MB is shown by BigFileView; the text here stays empty.
+  final bool big;
+  final GlobalKey<BigFileViewState> bigView = GlobalKey<BigFileViewState>();
+  bool bigChanged = false;
 
   String path;
   String savedText;
@@ -37,7 +51,7 @@ class OpenFile {
   // Why the last check could not be done.
   String? checkNote;
 
-  bool get changed => text.text != savedText;
+  bool get changed => big ? bigChanged : text.text != savedText;
 
   void dispose() {
     text.dispose();
@@ -52,6 +66,7 @@ class CodeEditor extends StatefulWidget {
     super.key,
     required this.runState,
     required this.isRunning,
+    required this.isPaused,
     required this.onRun,
     required this.onDebug,
     required this.onStop,
@@ -59,7 +74,11 @@ class CodeEditor extends StatefulWidget {
     required this.breakpointsOf,
     required this.pausedLineOf,
     required this.onToggleBreakpoint,
+    required this.onNewFile,
   });
+
+  // The + button beside the tabs.
+  final VoidCallback onNewFile;
 
   // true if an add-on knows how to run this file.
   final bool Function(String path) canRunOther;
@@ -72,6 +91,7 @@ class CodeEditor extends StatefulWidget {
   // Tells the buttons when a program starts or stops.
   final Listenable runState;
   final bool Function() isRunning;
+  final bool Function() isPaused;
 
   // The play, debug and stop buttons above the file.
   final VoidCallback onRun;
@@ -84,7 +104,7 @@ class CodeEditor extends StatefulWidget {
 
 class CodeEditorState extends State<CodeEditor> {
   // Bigger files make a simple text box slow.
-  static const int maxBytes = 300 * 1024;
+  static const int maxBytes = 1024 * 1024;
 
   final List<OpenFile> files = [];
   int current = 0;
@@ -120,6 +140,10 @@ class CodeEditorState extends State<CodeEditor> {
     await WidgetsBinding.instance.endOfFrame;
     final doc = file;
     if (!mounted || doc == null) return;
+    if (doc.big) {
+      doc.bigView.currentState?.showLine(line);
+      return;
+    }
     final lines = doc.text.text.split('\n');
     var offset = 0;
     for (var i = 0; i < line - 1 && i < lines.length - 1; i++) {
@@ -139,14 +163,19 @@ class CodeEditorState extends State<CodeEditor> {
     super.initState();
     // Ask before closing the app with unsaved changes.
     lifecycle = AppLifecycleListener(
-      onExitRequested: () async => await confirmLeaveAll()
-          ? AppExitResponse.exit
-          : AppExitResponse.cancel,
+      onExitRequested: () async {
+        if (!await confirmLeaveAll()) {
+          return AppExitResponse.cancel;
+        }
+        removeRemoteCopies();
+        return AppExitResponse.exit;
+      },
     );
   }
 
   @override
   void dispose() {
+    typing?.cancel();
     lifecycle.dispose();
     findFocus.dispose();
     for (final one in files) {
@@ -172,6 +201,10 @@ class CodeEditorState extends State<CodeEditor> {
     final index = indexOfPath(wanted);
     if (index < 0 || !mounted) return;
     final doc = files[index];
+    if (doc.big) {
+      doc.bigView.currentState?.reload();
+      return;
+    }
     final words = raw.replaceAll('\r\n', '\n');
     setState(() {
       doc.savedText = words;
@@ -187,10 +220,96 @@ class CodeEditorState extends State<CodeEditor> {
   final List<OpenFile> waiting = [];
   bool checkBusy = false;
 
+  // Folders already asked about since the app was opened.
+  final Set<String> asked = {};
+
+  Future<void> askTrust(OpenFile doc) async {
+    final folder = File(doc.path).parent.path;
+    asked.add(folder.toLowerCase());
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Do you trust this folder?'),
+        content: Text('$folder\n\n'
+            'To find errors, the language\'s own tool reads your files. '
+            'Say yes only if you know where these files came from.'),
+        actions: [
+          TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('No')),
+          TextButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('Yes, I trust it')),
+        ],
+      ),
+    );
+    if (yes != true || !mounted) return;
+    setState(() => trustFolder(folder));
+    for (final one in files) {
+      if (identical(one, doc) || (!slowCheck(one.path) && !one.changed)) {
+        queueCheck(one);
+      }
+    }
+  }
+
   void queueCheck(OpenFile doc) {
-    if (!canCheck(doc.path)) return;
+    if (doc.big || !canCheck(doc.path) || isRemote(doc.path)) return;
+    final folder = File(doc.path).parent.path;
+    if (!isTrustedFolder(folder)) {
+      if (asked.add(folder.toLowerCase())) {
+        Future.microtask(() {
+          if (mounted && files.contains(doc)) askTrust(doc);
+        });
+      }
+      return;
+    }
     waiting.remove(doc);
     waiting.add(doc);
+    runChecks();
+  }
+
+  // Waits until the typing stops, then checks what is on screen.
+  Timer? typing;
+
+  void typed(OpenFile doc) {
+    typing?.cancel();
+    if (isRemote(doc.path)) return;
+    if (smartHelp.on &&
+        doc.text.selection.isValid &&
+        isTrustedFolder(smartRoot(doc.path))) {
+      smartHelp.typed(doc.path, doc.text.text,
+          doc.text.selection.baseOffset, message);
+    }
+    if (!liveCheck(doc.path) ||
+        doc.text.text.length > CodeController.most ||
+        !isTrustedFolder(File(doc.path).parent.path)) {
+      return;
+    }
+    typing = Timer(
+        const Duration(milliseconds: 1500), () => checkTyped(doc));
+  }
+
+  Future<void> checkTyped(OpenFile doc) async {
+    if (!mounted || !files.contains(doc) || doc.text.isChecked) return;
+    // One check at a time, to stay light.
+    if (checkBusy) {
+      typed(doc);
+      return;
+    }
+    checkBusy = true;
+    final words = doc.text.text;
+    final path = doc.path;
+    final result = await checkFile(path, text: words);
+    checkBusy = false;
+    if (!mounted) return;
+    if (files.contains(doc) && doc.text.text == words && doc.path == path) {
+      setState(() {
+        doc.checkNote = result.note;
+        doc.text.setProblems(result.problems, words);
+      });
+    }
+    // A file saved meanwhile is still waiting.
     runChecks();
   }
 
@@ -239,12 +358,27 @@ class CodeEditorState extends State<CodeEditor> {
       key: ObjectKey(doc),
       valueListenable: doc.text,
       builder: (context, _, __) {
+        if (isRemote(doc.path)) {
+          return checkLine(
+              'Server file: ${remoteName(doc.path)}  (Save sends it back)',
+              Colors.amber);
+        }
         if (!canCheck(doc.path)) return const SizedBox.shrink();
+        if (!isTrustedFolder(File(doc.path).parent.path)) {
+          return checkLine(
+              'Not checked: folder not trusted. Click here to trust it.',
+              Colors.amber,
+              () => askTrust(doc));
+        }
         if (doc.checking) {
           return checkLine('Checking for errors...', Colors.white54);
         }
         if (!doc.text.isChecked) {
-          return checkLine('Press Ctrl+S to check for errors', Colors.white38);
+          return checkLine(
+              liveCheck(doc.path)
+                  ? 'Checks when you stop typing'
+                  : 'Press Ctrl+S to check for errors',
+              Colors.white38);
         }
         final note = doc.checkNote;
         if (note != null) return checkLine(note, Colors.amber);
@@ -268,7 +402,11 @@ class CodeEditorState extends State<CodeEditor> {
   // After a pull: shows the new text of open files that have no changes.
   Future<void> reloadFromDisk() async {
     for (final doc in [...files]) {
-      if (doc.changed) continue;
+      if (doc.changed || isRemote(doc.path)) continue;
+      if (doc.big) {
+        await doc.bigView.currentState?.reload();
+        continue;
+      }
       try {
         final raw = utf8.decode(await File(doc.path).readAsBytes());
         if (!mounted || !files.contains(doc) || doc.changed) continue;
@@ -290,7 +428,7 @@ class CodeEditorState extends State<CodeEditor> {
     // Give a newly opened file a frame, so undo knows its first text.
     await WidgetsBinding.instance.endOfFrame;
     final index = indexOfPath(wanted);
-    if (!mounted || index < 0) return false;
+    if (!mounted || index < 0 || files[index].big) return false;
     final doc = files[index];
     final lines = doc.text.text.split('\n');
     if (line < 1 || line > lines.length) return false;
@@ -312,7 +450,12 @@ class CodeEditorState extends State<CodeEditor> {
 
   // Opens the find and replace bar, or goes back to its find box.
   void openFind() {
-    if (file == null) return;
+    final doc = file;
+    if (doc == null) return;
+    if (doc.big) {
+      doc.bigView.currentState?.focusFind();
+      return;
+    }
     if (finding) {
       findFocus.requestFocus();
     } else {
@@ -389,8 +532,17 @@ class CodeEditorState extends State<CodeEditor> {
     }
     try {
       final source = File(newPath);
-      if (await source.length() > maxBytes) {
-        message('This file is too big for this version (over 300 KB).');
+      final size = await source.length();
+      if (size > BigFileView.limit) {
+        message('This file is over 100 MB, too big to open.');
+        return;
+      }
+      if (size > maxBytes) {
+        if (!mounted) return;
+        if (indexOfPath(newPath) < 0) {
+          files.add(OpenFile(newPath, '', false, false, big: true));
+        }
+        selectTab(indexOfPath(newPath));
         return;
       }
       final bytes = await source.readAsBytes();
@@ -428,14 +580,29 @@ class CodeEditorState extends State<CodeEditor> {
   }
 
   Future<bool> write(OpenFile doc, {bool check = true}) async {
+    if (doc.big) return await doc.bigView.currentState?.save() ?? false;
     final words = doc.text.text;
     final output =
         doc.windowsLines ? words.replaceAll('\n', '\r\n') : words;
     try {
-      await File(doc.path).writeAsBytes(
-        [if (doc.hasBom) ...[0xEF, 0xBB, 0xBF], ...utf8.encode(output)],
-        flush: true,
-      );
+      final bytes = [
+        if (doc.hasBom) ...[0xEF, 0xBB, 0xBF],
+        ...utf8.encode(output),
+      ];
+      if (isRemote(doc.path) && bytes.length > maxBytes) {
+        message('A server file can be up to 1 MB. Not saved.');
+        return false;
+      }
+      await File(doc.path).writeAsBytes(bytes, flush: true);
+      if (isRemote(doc.path)) {
+        // It counts as saved only when the server has it.
+        message('Saving to the server...');
+        final problem = await sendBack(doc.path, bytes);
+        if (!mounted) return false;
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        message(problem ?? 'Saved on the server.');
+        if (problem != null) return false;
+      }
       if (mounted) {
         setState(() => doc.savedText = words);
         if (check) queueCheck(doc);
@@ -452,6 +619,16 @@ class CodeEditorState extends State<CodeEditor> {
   Future<bool> save({bool check = true}) async {
     final doc = file;
     return doc == null ? true : write(doc, check: check);
+  }
+
+  // Saves every changed file inside a project folder before it is built.
+  Future<bool> saveUnder(String folder) async {
+    for (final doc in [...files]) {
+      if (doc.changed && insideFolder(doc.path, folder)) {
+        if (!await write(doc, check: false)) return false;
+      }
+    }
+    return true;
   }
 
   // ---- Actions used by the File and Edit menus ----
@@ -472,6 +649,7 @@ class CodeEditorState extends State<CodeEditor> {
         current = files.isEmpty ? 0 : files.length - 1;
       }
     });
+    forgetRemote(doc.path);
     // Free it after it has left the screen.
     WidgetsBinding.instance.addPostFrameCallback((_) => doc.dispose());
     focusCurrent();
@@ -481,6 +659,10 @@ class CodeEditorState extends State<CodeEditor> {
   Future<bool> saveAs(String newPath) async {
     final doc = file;
     if (doc == null) return false;
+    if (doc.big) {
+      message('Save As does not work on a big file.');
+      return false;
+    }
     try {
       if (await File(newPath).exists()) {
         message('A file with this name already exists.');
@@ -494,6 +676,7 @@ class CodeEditorState extends State<CodeEditor> {
     doc.path = newPath;
     final ok = await write(doc, check: false);
     if (!ok) doc.path = oldPath;
+    if (ok) forgetRemote(oldPath);
     // The colours follow the new file ending.
     doc.text.path = doc.path;
     if (ok) queueCheck(doc);
@@ -512,6 +695,210 @@ class CodeEditorState extends State<CodeEditor> {
         doc.text.selection = selection;
       }
     });
+  }
+
+  Future<bool> trustForSmart(String folder) async {
+    if (isTrustedFolder(folder)) return true;
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Do you trust this folder?'),
+        content: Text('$folder\n\n'
+            'Smart help runs the language\'s own server, which can run '
+            'scripts inside the project. Say yes only if you know where '
+            'it came from.'),
+        actions: [
+          TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('No')),
+          TextButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('Yes, I trust it')),
+        ],
+      ),
+    );
+    if (yes != true || !mounted) return false;
+    setState(() => trustFolder(folder));
+    return true;
+  }
+
+  Future<void> toggleSmart() async {
+    if (smartHelp.on) {
+      smartHelp.switchOff();
+      setState(() {});
+      message('Smart help is off. Its memory is free again.');
+      return;
+    }
+    final doc = file;
+    if (doc == null) return;
+    if (isRemote(doc.path)) {
+      message('Smart help does not work on server files.');
+      return;
+    }
+    if (smartLanguage(doc.path) == null) {
+      message('Smart help works with Dart, Go, Rust, C, C++ and Python.');
+      return;
+    }
+    if (!await trustForSmart(smartRoot(doc.path)) || !mounted) return;
+    smartHelp.switchOn();
+    setState(() {});
+    message('Smart help is on. It needs a little time at first, '
+        'and more memory.');
+  }
+
+  bool renaming = false;
+
+  // Renames the name at the cursor in every file of the project.
+  Future<void> renameEverywhere() async {
+    final doc = file;
+    if (doc == null || renaming) return;
+    if (!smartHelp.on) {
+      message('Switch on Smart help first (the star icon).');
+      return;
+    }
+    final text = doc.text.text;
+    final cursor = doc.text.selection.baseOffset;
+    var old = '';
+    for (final found in RegExp(r'[\p{L}_][\p{L}\p{M}\p{N}_]*', unicode: true)
+        .allMatches(text)) {
+      if (found.start <= cursor && cursor <= found.end) old = found[0]!;
+    }
+    if (isRemote(doc.path)) {
+      message('Rename everywhere does not work on server files.');
+      return;
+    }
+    if (smartLanguage(doc.path) == null || old.isEmpty) {
+      message('Click inside a name in the code first.');
+      return;
+    }
+    if (!await trustForSmart(smartRoot(doc.path)) || !mounted) return;
+    final box = TextEditingController(text: old);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text('Rename "$old" everywhere'),
+        content: TextField(
+          controller: box,
+          autofocus: true,
+          onSubmitted: (words) => Navigator.pop(dialog, words),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Cancel')),
+          TextButton(
+              onPressed: () => Navigator.pop(dialog, box.text),
+              child: const Text('Rename')),
+        ],
+      ),
+    );
+    final wanted = name?.trim() ?? '';
+    if (!mounted || wanted.isEmpty || wanted == old) return;
+    if (doc.text.text != text) return;
+    renaming = true;
+    message('Looking through the project...');
+    try {
+      final changes = await smartHelp.rename(doc.path,
+          {for (final one in files) one.path: one.text.text}, cursor, wanted);
+      if (!mounted) return;
+      if (changes.isEmpty) {
+        message('Nothing to rename here.');
+        return;
+      }
+      final places =
+          changes.values.fold<int>(0, (sum, list) => sum + list.length);
+      final yes = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: Text('Change $places places in ${changes.length} files?'),
+          content: Text('${changes.keys.map(baseName).join('\n')}\n\n'
+              'Files that are not open are saved at once.'),
+          actions: [
+            TextButton(
+                autofocus: true,
+                onPressed: () => Navigator.pop(dialog, false),
+                child: const Text('No')),
+            TextButton(
+                onPressed: () => Navigator.pop(dialog, true),
+                child: const Text('Yes, change them')),
+          ],
+        ),
+      );
+      if (yes != true || !mounted) return;
+      for (final item in changes.entries) {
+        final open = files.where((one) => one.path == item.key).toList();
+        if (open.isNotEmpty) {
+          final code = open.first.text;
+          final after = applyEdits(code.text, item.value);
+          final at = code.selection.baseOffset.clamp(0, after.length);
+          code.value = TextEditingValue(
+              text: after, selection: TextSelection.collapsed(offset: at));
+        } else {
+          // Line endings and the file's first mark stay as they were.
+          final bytes = File(item.key).readAsBytesSync();
+          final mark = bytes.length >= 3 &&
+              bytes[0] == 0xEF &&
+              bytes[1] == 0xBB &&
+              bytes[2] == 0xBF;
+          final after = applyEdits(
+              utf8.decode(mark ? bytes.sublist(3) : bytes), item.value);
+          File(item.key).writeAsBytesSync(
+              [if (mark) ...const [0xEF, 0xBB, 0xBF], ...utf8.encode(after)]);
+        }
+      }
+      setState(() {});
+      message('Renamed. Save the open files.');
+    } on SmartProblem catch (e) {
+      message(e.words);
+    } on FileSystemException catch (e) {
+      message('Could not change a file: ${e.message}');
+    } on FormatException {
+      message('A file is not plain text, so renaming stopped.');
+    } finally {
+      renaming = false;
+    }
+  }
+
+  bool formatting = false;
+
+  // Tidies the file on screen. Undo brings back the old text.
+  Future<void> format() async {
+    final doc = file;
+    if (doc == null || doc.big || formatting) return;
+    final before = doc.text.text;
+    formatting = true;
+    String after;
+    try {
+      after = await formatCode(doc.path, before);
+    } on FormatProblem catch (e) {
+      message(e.words);
+      return;
+    } finally {
+      formatting = false;
+    }
+    // The person typed meanwhile: leave their text alone.
+    if (!mounted || !files.contains(doc) || doc.text.text != before) return;
+    if (after == before) {
+      message('The code is already tidy.');
+      return;
+    }
+    // Keep the cursor on the same line.
+    final cursor = doc.text.selection.baseOffset;
+    final line = cursor < 0
+        ? 0
+        : '\n'.allMatches(before.substring(0, cursor)).length;
+    var offset = 0;
+    for (var i = 0; i < line; i++) {
+      final next = after.indexOf('\n', offset);
+      if (next < 0) break;
+      offset = next + 1;
+    }
+    doc.text.value = TextEditingValue(
+        text: after, selection: TextSelection.collapsed(offset: offset));
+    setState(() {});
+    typed(doc);
+    doc.focus.requestFocus();
   }
 
   void undo() {
@@ -573,7 +960,7 @@ class CodeEditorState extends State<CodeEditor> {
   // Puts text at the cursor. Returns false if no file is open.
   bool insert(String words) {
     final doc = file;
-    if (doc == null) return false;
+    if (doc == null || doc.big) return false;
     final end = TextSelection.collapsed(offset: doc.text.text.length);
     replaceSelection(doc, words,
         doc.text.selection.isValid ? doc.text.selection : end);
@@ -646,8 +1033,11 @@ class CodeEditorState extends State<CodeEditor> {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        runButton(Icons.play_arrow, Colors.greenAccent, 'Run (Ctrl+F5)',
-            running ? null : widget.onRun),
+        runButton(
+            Icons.play_arrow,
+            Colors.greenAccent,
+            widget.isPaused() ? 'Continue' : 'Run (stops at red dots)',
+            running && !widget.isPaused() ? null : widget.onRun),
         if (debuggable)
           runButton(Icons.bug_report_outlined, Colors.white, 'Debug (F5)',
               widget.onDebug),
@@ -662,7 +1052,7 @@ class CodeEditorState extends State<CodeEditor> {
     final doc = files[index];
     final active = index == current;
     return Tooltip(
-      message: doc.path,
+      message: remoteName(doc.path) ?? doc.path,
       waitDuration: const Duration(milliseconds: 700),
       child: InkWell(
         onTap: () => selectTab(index),
@@ -678,6 +1068,7 @@ class CodeEditorState extends State<CodeEditor> {
           child: Row(
             children: [
               Text(
+                '${isRemote(doc.path) ? 'SSH: ' : ''}'
                 '${baseName(doc.path)}${doc.changed ? '  ●' : ''}',
                 style: TextStyle(
                     fontSize: 13,
@@ -698,6 +1089,25 @@ class CodeEditorState extends State<CodeEditor> {
   Widget textBox(int index) {
     final doc = files[index];
     final hidden = index != current;
+    if (doc.big) {
+      return Offstage(
+        key: ObjectKey(doc),
+        offstage: hidden,
+        child: ExcludeFocus(
+          excluding: hidden,
+          child: Focus(
+            focusNode: doc.focus,
+            child: BigFileView(
+              key: doc.bigView,
+              path: doc.path,
+              focus: doc.focus,
+              onChanged: (changed) =>
+                  setState(() => doc.bigChanged = changed),
+            ),
+          ),
+        ),
+      );
+    }
     final debuggable = debugLanguage(doc.path) != null;
     return Offstage(
       key: ObjectKey(doc),
@@ -722,6 +1132,7 @@ class CodeEditorState extends State<CodeEditor> {
               child: TextField(
                 controller: doc.text,
                 undoController: doc.history,
+                inputFormatters: [IndentFormatter(() => doc.path)],
                 focusNode: doc.focus,
                 scrollController: doc.scroll,
                 expands: true,
@@ -733,7 +1144,10 @@ class CodeEditorState extends State<CodeEditor> {
                   border: InputBorder.none,
                   contentPadding: EdgeInsets.fromLTRB(8, 12, 12, 12),
                 ),
-                onChanged: (_) => setState(() {}),
+                onChanged: (_) {
+                  setState(() {});
+                  typed(doc);
+                },
               ),
             ),
           ],
@@ -765,6 +1179,9 @@ class CodeEditorState extends State<CodeEditor> {
         const SingleActivator(LogicalKeyboardKey.keyS, control: true): () {
           save();
         },
+        const SingleActivator(LogicalKeyboardKey.f2): () {
+          renameEverywhere();
+        },
         const SingleActivator(LogicalKeyboardKey.keyW, control: true): () {
           closeFile();
         },
@@ -773,7 +1190,7 @@ class CodeEditorState extends State<CodeEditor> {
         const SingleActivator(LogicalKeyboardKey.keyH, control: true):
             openFind,
         // Tab adds spaces only while typing in the file.
-        if (!finding)
+        if (!finding && !doc.big)
           const SingleActivator(LogicalKeyboardKey.tab): tabKey,
       },
       child: Column(
@@ -787,6 +1204,13 @@ class CodeEditorState extends State<CodeEditor> {
                     scrollDirection: Axis.horizontal,
                     children: [
                       for (var i = 0; i < files.length; i++) fileTab(i),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Center(
+                          child: smallButton(
+                              Icons.add, 'New file', widget.onNewFile),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -797,6 +1221,7 @@ class CodeEditorState extends State<CodeEditor> {
                       Listenable.merge([widget.runState, installedAddOns]),
                   builder: (_, __) => runButtons(),
                 ),
+                if (!doc.big) ...[
                 ValueListenableBuilder<TextEditingValue>(
                   key: ObjectKey(doc),
                   valueListenable: doc.text,
@@ -804,6 +1229,25 @@ class CodeEditorState extends State<CodeEditor> {
                       style: const TextStyle(color: Colors.white54)),
                 ),
                 const SizedBox(width: 8),
+                smallButton(
+                    smartHelp.on ? Icons.star : Icons.star_border,
+                    smartHelp.on
+                        ? 'Smart help is on (click to switch off)'
+                        : 'Smart help is off (click to switch on)', () {
+                  toggleSmart();
+                }),
+                const SizedBox(width: 6),
+                smallButton(Icons.drive_file_rename_outline,
+                    'Rename everywhere (F2)', () {
+                  renameEverywhere();
+                }),
+                const SizedBox(width: 6),
+                smallButton(Icons.auto_fix_high, 'Format code (Shift+Alt+F)',
+                    () {
+                  format();
+                }),
+                const SizedBox(width: 6),
+                ],
                 smallButton(Icons.save_outlined, 'Save (Ctrl+S)', () {
                   save();
                 }),
@@ -812,7 +1256,7 @@ class CodeEditorState extends State<CodeEditor> {
             ),
           ),
           const Divider(height: 1, color: Colors.white24),
-          if (finding)
+          if (finding && !doc.big)
             FindBar(
               key: ObjectKey(doc),
               text: doc.text,
@@ -828,11 +1272,13 @@ class CodeEditorState extends State<CodeEditor> {
               ],
             ),
           ),
-          problemBar(doc),
-          SuggestBar(
-            code: doc.text,
-            onPick: (word) => accept(doc, word),
-          ),
+          if (!doc.big) ...[
+            problemBar(doc),
+            SuggestBar(
+              code: doc.text,
+              onPick: (word) => accept(doc, word),
+            ),
+          ],
         ],
       ),
     );
